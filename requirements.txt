@@ -1,0 +1,8 @@
+# 浏览器自动化执行层（browser.py，系统 Chrome 兜底启动）
+playwright>=1.62
+
+# LLM function-calling 客户端（AsyncOpenAI，兼容 DeepSeek 等 OpenAI 兼容接口）
+openai>=2.16
+
+# .env 配置加载（main.py 以 override=True 保证 .env 为唯一事实来源）
+python-dotenv>=1.2

@@ -1,0 +1,19 @@
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# 环境变量（含 API 密钥，绝不可提交）
+.env
+.env.*
+!.env.example
+
+# Python 缓存 / 编译产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# 任务记忆落盘
+/memories/

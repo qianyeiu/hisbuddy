@@ -1,0 +1,136 @@
+# web_agent — 一个极简的通用 Browser Agent
+
+用自然语言任务驱动真实浏览器完成**网页数据抓取、表单填写、登录**等操作。
+
+架构核心一句话：**LLM 决定做什么，Playwright 负责怎么做**。设计细节见 [Agent.md](Agent.md)。
+
+## 特性
+
+- 纯文本页面快照驱动 LLM 决策（无需视觉模型，当前接 DeepSeek）
+- 9 个最小工具集：`goto / click / type_text / select_option / press_enter / scroll / read_text / ask_human / done`
+- **人工介入(HITL)**：agent 遇到需要人工判断的歧义点（选哪个项目/功能模块）时调用 `ask_human`，暂停 LLM 循环，人工直接在浏览器里操作，完成后 agent 自动继续
+- **任务记忆**：介入期间录制人工的操作，连同 agent 的动作一起存成语义步骤；下次相似/相同任务自动回放导航与选择部分，内容交给 LLM 按新任务重填
+- 原生 value setter 兼容 React/Vue 受控组件表单
+- 登录态 cookie 落盘复用（`storage_state`）
+- 零额外依赖，`agent.py` 一个循环搞定
+
+## 环境要求
+
+- Python 3.14+（已在 .venv 验证）
+- 依赖见 `requirements.txt`：`playwright`、`openai`、`python-dotenv`
+- 浏览器：优先用系统 Chrome（`channel="chrome"` 兜底，本机实测最稳）；如需 bundled Chromium 自行 `playwright install chromium`
+
+## 安装
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## 配置（.env）
+
+项目根目录 `.env` 提供 LLM 配置（当前为 DeepSeek，任何 OpenAI 兼容接口都可用）：
+
+```
+LLM_API_KEY=sk-xxxx
+LLM_BASE_URL=https://api.deepseek.com/v1
+LLM_MODEL=deepseek-chat
+```
+
+> `main.py` 用 `load_dotenv(override=True)` 加载，`.env` 是唯一事实来源；shell 里残留的失效 key 不会影响运行。
+> 代码只读取上面三个键（旧配置里的 `LLM_PROVIDER` / `DEEPSEEK_API_KEY` 未被使用）；换用其它 OpenAI 兼容服务时改 `LLM_BASE_URL` + `LLM_MODEL` 即可。
+
+## 用法
+
+**不传命令行参数** —— 所有配置都是 `main.py` 顶部的常量，改完直接运行即可，方便打断点调试：
+
+```python
+# main.py 顶部「任务配置」区，直接改值保存后运行
+TASK = "打开 https://example.com 并总结页面内容"
+START_URL = None        # 开始任务前先打开该网址
+HEADED = True           # 显示浏览器窗口（False 则 headless 后台运行）
+MAX_STEPS = 20          # 最大操作步数
+LOGIN_STATE = None      # cookie/登录态文件，存在则复用、结束时保存
+```
+
+```bash
+# 在项目根目录运行（保证读到 .env）
+python main.py
+```
+
+### 配置项
+
+| 常量 | 默认 | 说明 |
+|---|---|---|
+| `TASK` | 必填 | 任务描述，自然语言 |
+| `START_URL` | `None` | 开始任务前先打开该网址 |
+| `HEADED` | `True` | 显示浏览器窗口（`False` 则 headless） |
+| `MAX_STEPS` | `20` | 最大操作步数 |
+| `LOGIN_STATE` | `None` | cookie/登录态文件，存在则复用、结束时保存 |
+| `ENABLE_MEMORY` | `True` | 启用任务记忆（落盘 + 相似任务自动回放） |
+| `MEMORY_DIR` | `"memories"` | 记忆文件目录 |
+| `REPLAY_CONFIRM` | `True` | 匹配到记忆时先在终端询问确认，再自动执行 |
+
+登录态示例：首次设 `LOGIN_STATE = "session.json"` 并跑登录任务保存 cookie，之后改 `TASK` 为抓取任务即可自动复用登录态。
+
+## 人工介入与任务记忆（MVP 工作流）
+
+适合"步骤固定但中途需要人工判断"的任务（如：在需求平台给某个项目/功能模块增加需求）。
+
+1. **首次运行**：agent 遇到歧义点（找不到/不确定选哪个项目或模块）时调用 `ask_human(question)`，暂停 LLM 循环，并在页面右上角注入浮层面板（问题 + 可选"给 Agent 的提示" + **完成按钮**）。
+2. **人工介入**：直接在（有头）浏览器里操作——点项目、选模块、填内容。期间 agent 通过注入页面的 JS 把人工的点击/输入/下拉/回车/跳转**录制成语义步骤**。
+3. **继续**：点"✅ 操作完成"（或 `Ctrl+Shift+Enter`、终端输入 `continue`）后，agent 基于最新页面状态继续完成剩余操作。
+4. **记忆**：任务完成（或达到步数）时，整条 trace（agent 动作 + 人工操作）存为 `MEMORY_DIR/` 下的 JSON。
+5. **自动执行**：下次输入相似任务时，先按核心意图匹配记忆，确认后**自动回放导航与选择步骤**；遇到第一个"填内容"输入框即暂停，把剩余步骤作为参考交给 LLM，让它**按新任务重填内容**并提交——人工不再需要重复选择。
+
+> 三种结束人工介入的方式：页面上的完成按钮 / 页面内 `Ctrl+Shift+Enter` / 终端输入 `continue` 回车。
+
+## 本地冒烟与端到端测试
+
+```bash
+# 纯本地验证（无需 LLM key）：回放 / 人工操作录制 / 记忆匹配 / 语义匹配
+./.venv/bin/python tests/smoke_test.py
+
+# 端到端（需要 .env 的 LLM_API_KEY，真实调 DeepSeek）：人工介入+记忆 → 相似任务自动回放
+./.venv/bin/python tests/e2e_llm.py
+```
+
+## 运行日志
+
+每一步的 LLM 决策会打印，方便跟踪失败点：
+
+```
+浏览器已启动: chromium channel=chrome
+[STEP 0] goto({'url': 'https://example.com'})
+[STEP 1] done({'answer': '...'})
+
+===== 最终结果 =====
+...
+```
+
+## 冒烟验证
+
+```python
+# main.py 顶部配置:
+TASK = "打开 https://example.com 并总结页面内容"
+MAX_STEPS = 10
+```
+```bash
+python main.py
+# 期望: 浏览器启动 → goto → done → 一段页面总结
+```
+
+```python
+# main.py 顶部配置:
+TASK = "去 https://www.bing.com 搜索 python 并把第一条结果标题告诉我"
+MAX_STEPS = 12
+```
+```bash
+python main.py
+# 期望: type_text → press_enter → 答出第一条结果
+```
+
+## 扩展
+
+加新工具只需改 `tools.py`（注册 schema + 实现 `_do_xxx`），`agent.py` 不用动。详见 [Agent.md](Agent.md#如何扩展一个新工具)。
