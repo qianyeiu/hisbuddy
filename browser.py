@@ -53,7 +53,36 @@ COLLECT_JS = r"""() => {
 
 
 def render_observation(data, max_elements=60):
-    """把快照渲染成给 LLM 看的文本。"""
+    """把快照渲染成给 LLM 看的文本。
+
+    data 可以是:
+    - dict:        单页面数据(向后兼容)
+    - list of (label, data): 多页面数据, 自动加分隔标题
+    """
+    if isinstance(data, list):
+        if len(data) == 1:
+            return render_observation(data[0][1], max_elements)
+        parts = []
+        gi = 0
+        for label, d in data:
+            lines = [f"\n===== 页面: {label} =====",
+                     f"Title: {d['title']}", "可交互元素:"]
+            shown = 0
+            for n in d["meta"]:
+                if shown >= max_elements:
+                    break
+                attr = " ".join(f'{k}="{v}"' for k, v in n["attrs"].items())
+                tag = f"<{n['tag']}" + (f' {attr}' if attr else "") + f">{n['text']}</{n['tag']}>"
+                lines.append(f"[{gi}] {tag}")
+                gi += 1
+                shown += 1
+            if len(d["meta"]) > shown:
+                lines.append(f"...(该页共 {len(d['meta'])} 个元素, 仅显示前 {shown} 个)")
+            lines.append("--- 页面可见文本(节选) ---")
+            lines.append(d["text"])
+            parts.append("\n".join(lines))
+        return "\n".join(parts)
+
     lines = [f"URL: {data['url']}", f"Title: {data['title']}", "可交互元素:"]
     for i, n in enumerate(data["meta"][:max_elements]):
         attr = " ".join(f'{k}="{v}"' for k, v in n["attrs"].items())
@@ -74,6 +103,7 @@ class Browser:
         self.browser = None
         self.context = None
         self.page = None
+        self.pages = []           # 跟踪所有打开的页面(主页面 + 弹窗/子页面)
         self.launched_via = None
 
     async def start(self):
@@ -98,9 +128,25 @@ class Browser:
         ctx_kwargs = {"storage_state": self.login_state} if self.login_state else {}
         self.context = await self.browser.new_context(**ctx_kwargs)
         self.page = await self.context.new_page()
+        self.pages = [self.page]
         # 自动关闭 alert/confirm, 避免挂起
         self.page.on("dialog", lambda d: asyncio.create_task(d.dismiss()))
+        # 监听新页面(弹窗/新标签页), 自动跟踪并注入录制 JS
+        self.context.on("page", lambda p: asyncio.create_task(self._on_popup(p)))
         return self.page
+
+    async def _on_popup(self, page):
+        """处理新打开的弹窗/标签页: 跟踪、设置 dialog 处理、注入录制 JS。"""
+        self.pages.append(page)
+        page.on("dialog", lambda d: asyncio.create_task(d.dismiss()))
+        page.on("close", lambda: self.pages.remove(page) if page in self.pages else None)
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=10000)
+            from hitl import RECORDER_JS
+            await page.evaluate(RECORDER_JS)
+            print(f"📄 已跟踪新页面并注入录制: {page.url}", flush=True)
+        except Exception:  # noqa: BLE001
+            pass
 
     async def snapshot_handle(self, retries=3):
         """收集当前页面。返回 (handle, data)：
@@ -117,6 +163,31 @@ class Browser:
                 if i == retries - 1:
                     raise
                 await asyncio.sleep(0.4)
+
+    async def snapshot_all(self, retries=3):
+        """收集所有打开的页面。返回 (page_map, all_data)：
+        page_map: {index: page} 元素全局编号 → 所在 Page, 供动作路由;
+        all_data: [(page, data, handle), ...] 每个页面的 Page 对象、快照数据和 JSHandle。
+        已关闭的页面自动跳过。
+        """
+        page_map, all_data = {}, []
+        for p in list(self.pages):
+            if p.is_closed():
+                self.pages.remove(p)
+                continue
+            for i in range(retries):
+                try:
+                    handle = await p.evaluate_handle(COLLECT_JS)
+                    data = await handle.json_value()
+                    for _ in range(len(data.get("meta", []))):
+                        page_map[len(page_map)] = p
+                    all_data.append((p, data, handle))
+                    break
+                except Exception:  # noqa: BLE001
+                    if i == retries - 1:
+                        break
+                    await asyncio.sleep(0.4)
+        return page_map, all_data
 
     async def close(self):
         if self.context:

@@ -16,7 +16,7 @@ load_dotenv(override=True)
 # ==================== 任务配置(调试时直接改这里) ====================
 
 # 任务描述: 自然语言告诉 agent 做什么
-TASK = "打开https://www.saucedemo.com/，买一块巧克力。"
+TASK = "帮我考试，考试地址是https://ilearning.huawei.com/iexam/100000/examInfo?examId=1975"
 
 # 可选: 开始任务前先打开该网址
 START_URL = None  # 例如 "https://example.com"
@@ -25,7 +25,7 @@ START_URL = None  # 例如 "https://example.com"
 HEADED = True
 
 # 最大操作步数
-MAX_STEPS = 20
+MAX_STEPS = 100
 
 # cookie/登录态文件路径(存在则复用, 结束时保存)
 LOGIN_STATE = None  # 例如 "session.json"

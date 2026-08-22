@@ -81,9 +81,12 @@ class ToolRunner:
         self.last_human_note = ""
         self._handle = None  # 当前页元素 JSHandle
         self._data = None    # 序列化后的元信息
+        self._page_map = {}  # 全局元素 index → Page 映射(多页面)
+        self._handle_map = {}  # Page → JSHandle 映射(供多页面动作路由)
+        self._handles = []   # 所有页面的 JSHandle 列表
 
     async def observe(self):
-        """收集当前页面, 返回渲染后的观察字符串(给 LLM 看)。"""
+        """收集所有页面(主页面+子页面), 返回渲染后的观察字符串(给 LLM 看)。"""
         page = self.browser.page
         # 等可能的跳转/重渲染落定
         try:
@@ -91,8 +94,15 @@ class ToolRunner:
         except Exception:  # noqa: BLE001
             pass
         await page.wait_for_timeout(300)
-        self._handle, self._data = await self.browser.snapshot_handle()
-        return render_observation(self._data)
+        self._page_map, all_data = await self.browser.snapshot_all()
+        self._handles = [h for _, _, h in all_data]
+        # 直接用 page 对象映射 handle, 无需 URL 匹配
+        self._handle_map = {p: h for p, _, h in all_data}
+        self._data = all_data[0][1] if all_data else None
+        self._handle = all_data[0][2] if all_data else None
+        # 渲染: 用 page.url 作为标签
+        render_data = [(p.url, d) for p, d, _ in all_data]
+        return render_observation(render_data)
 
     def current_meta(self):
         """当前快照的元素元信息列表(供 replay 语义匹配)。"""
@@ -105,12 +115,16 @@ class ToolRunner:
             return None
         return meta[index]
 
-    async def _eval(self, fn_js, arg):
-        """在缓存的 JSHandle 上执行动作。句柄失效(页面已导航)时自动重新收集再重试一次。"""
-        if self._handle is None:
+    async def _eval(self, fn_js, arg, target_page=None):
+        """在缓存的 JSHandle 上执行动作。句柄失效(页面已导航)时自动重新收集再重试一次。
+        target_page: 指定在哪个页面执行(多页面路由), 为 None 时使用主页面。
+        """
+        if not self._handles:
             await self.observe()
+        # 通过 _handle_map 直接找到目标页面的 handle
+        handle = self._handle_map.get(target_page, self._handle) if target_page else self._handle
         try:
-            return await self._handle.evaluate(fn_js, arg)
+            return await handle.evaluate(fn_js, arg)
         except Exception:  # noqa: BLE001
             await self.observe()
             return await self._handle.evaluate(fn_js, arg)
@@ -136,6 +150,7 @@ class ToolRunner:
         return f"已打开 {url}"
 
     async def _do_click(self, index):
+        page = self._page_map.get(index, self.browser.page)
         ok = await self._eval(
             """(obj, index) => {
                 const el = obj.els[index];
@@ -145,12 +160,14 @@ class ToolRunner:
                 return true;
             }""",
             index,
+            target_page=page,
         )
         if not ok:
             raise ToolError(f"index {index} 不存在或不可点击")
         return f"已点击 [{index}]"
 
     async def _do_type_text(self, index, text):
+        page = self._page_map.get(index, self.browser.page)
         ok = await self._eval(
             """(obj, args) => {
                 const [index, text] = args;
@@ -172,12 +189,14 @@ class ToolRunner:
                 return true;
             }""",
             [index, text],
+            target_page=page,
         )
         if not ok:
             raise ToolError(f"index {index} 不是可输入元素")
         return f"已向 [{index}] 输入文本"
 
     async def _do_select_option(self, index, value):
+        page = self._page_map.get(index, self.browser.page)
         ok = await self._eval(
             """(obj, args) => {
                 const [index, value] = args;
@@ -191,12 +210,14 @@ class ToolRunner:
                 return true;
             }""",
             [index, value],
+            target_page=page,
         )
         if not ok:
             raise ToolError(f"index {index} 不是下拉框, 或找不到选项 {value}")
         return f"已为 [{index}] 选择 {value}"
 
     async def _do_press_enter(self, index):
+        page = self._page_map.get(index, self.browser.page)
         ok = await self._eval(
             """(obj, index) => {
                 const el = obj.els[index];
@@ -205,10 +226,11 @@ class ToolRunner:
                 return true;
             }""",
             index,
+            target_page=page,
         )
         if not ok:
             raise ToolError(f"index {index} 不存在")
-        await self.browser.page.keyboard.press("Enter")
+        await page.keyboard.press("Enter")
         return f"已在 [{index}] 上按回车"
 
     async def _do_scroll(self, direction):
@@ -225,9 +247,15 @@ class ToolRunner:
         return f"已滚动 {direction}"
 
     async def _do_read_text(self):
-        handle, data = await self.browser.snapshot_handle()
-        self._handle, self._data = handle, data
-        return f"页面文本:\n{data['text']}"
+        self._page_map, all_data = await self.browser.snapshot_all()
+        self._handles = [h for _, _, h in all_data]
+        self._handle_map = {p: h for p, _, h in all_data}
+        self._handle = all_data[0][2] if all_data else None
+        self._data = all_data[0][1] if all_data else None
+        parts = []
+        for page, data, _ in all_data:
+            parts.append(f"[页面: {page.url}]\n{data['text']}")
+        return "页面文本:\n" + "\n\n".join(parts)
 
     async def _do_ask_human(self, question):
         if self.hitl is None:

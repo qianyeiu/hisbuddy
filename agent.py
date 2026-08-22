@@ -76,16 +76,55 @@ class BrowserAgent:
 
     # ---------- 主循环 ----------
 
+    @staticmethod
+    def _trim_messages(messages, max_bytes=800_000):
+        """裁剪历史消息, 防止请求体超过代理上传限制(~1MB)。
+        保留: system + 原始任务 + 最近的消息。从前往后丢弃中间历史。
+        """
+        total = sum(len(json.dumps(m, ensure_ascii=False).encode("utf-8", errors="replace"))
+                    for m in messages)
+        if total <= max_bytes:
+            return messages
+
+        # 保留前 2 条(system + 原始任务), 从尾部往回累加
+        keep_head = messages[:2]
+        rest = messages[2:]
+        kept = []
+        size = sum(len(json.dumps(m, ensure_ascii=False).encode("utf-8", errors="replace"))
+                   for m in keep_head)
+        for m in reversed(rest):
+            m_size = len(json.dumps(m, ensure_ascii=False).encode("utf-8", errors="replace"))
+            if size + m_size > max_bytes:
+                break
+            kept.append(m)
+            size += m_size
+
+        kept.reverse()
+        result = keep_head + kept
+        if len(result) < len(messages):
+            result.insert(2, {"role": "user",
+                              "content": "(较早的操作历史已省略, 请基于当前页面状态继续)"})
+        return result
+
     async def _loop(self, task, messages, max_steps, record_trace):
         trace = []
+        obs_index = None  # 跟踪当前观察消息在 messages 中的位置, 每轮替换而非追加
         for step in range(max_steps):
-            # 观察: 刷新快照, 追加给模型
+            # 观察: 刷新快照, 替换上一轮观察(避免上下文无限膨胀触发代理上传限制)
             obs = await self.tools.observe()
-            messages.append({"role": "user", "content": "【当前页面状态】\n" + obs})
+            obs_msg = {"role": "user", "content": "【当前页面状态】\n" + obs}
+            if obs_index is not None and obs_index < len(messages):
+                messages[obs_index] = obs_msg
+            else:
+                obs_index = len(messages)
+                messages.append(obs_msg)
+
+            # 裁剪历史消息, 防止请求体超过代理上传限制(~1MB)
+            send_messages = self._trim_messages(messages)
 
             resp = await self.llm.chat.completions.create(
                 model=self.model,
-                messages=messages,
+                messages=send_messages,
                 tools=self.schemas,
                 tool_choice="auto",
             )
