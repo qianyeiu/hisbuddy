@@ -26,7 +26,46 @@ RECORDER_JS = r"""(() => {
   window.__agent_rec_installed__ = true;
   window.__agent_rec__ = { events: [], done: false, note: '', accumulated: 0 };
 
-  const TAGLIST = 'a,button,input,select,textarea,[role="button"],[role="link"],[contenteditable="true"],[onclick],[tabindex]';
+  // 可交互判断与 browser.py 的 COLLECT_JS 同源(强信号 + cursor:pointer 弱信号),
+  // 保证人工点击 div/li 等自定义选项也能被录成语义步骤。
+  const INTERACTIVE_TAGS = new Set(['a','button','input','select','textarea','summary','label','li']);
+  const INTERACTIVE_ROLES = new Set(['button','link','option','checkbox','radio','menuitem','menuitemcheckbox','menuitemradio','tab','switch','combobox','textbox','searchbox','listbox','slider','spinbutton','treeitem','gridcell']);
+  const INLINE_EVENTS = ['onclick','onmousedown','onmouseup','onkeydown','onkeypress','oninput','onchange','onfocus','ontouchstart'];
+  // 强信号与 browser.py 的 COLLECT_JS 同源: 内建标签/role/内联事件/tabindex/contenteditable。
+  // 弱信号(仅 cursor:pointer)单独走 isInteractive 里。
+  const BARE_TAGS = new Set(['img','svg','canvas','video','audio','iframe','br','hr','embed','object','picture','source']);
+  function isStrong(el) {
+    if (INTERACTIVE_TAGS.has(el.tagName.toLowerCase())) return true;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (INTERACTIVE_ROLES.has(role)) return true;
+    for (const ev of INLINE_EVENTS) if (el.hasAttribute(ev)) return true;
+    const ti = el.getAttribute('tabindex');
+    if (ti !== null && parseInt(ti, 10) >= 0) return true;
+    if (el.isContentEditable) return true;
+    return false;
+  }
+  function isInteractive(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (isStrong(el)) return true;
+    try {
+      const cur = getComputedStyle(el).cursor;
+      return cur === 'pointer' || cur === 'hand';
+    } catch (e) { return false; }
+  }
+  function nearestInteractive(target) {
+    // 点击点优先归到强信号/带文本的交互祖先(如选项 div.option>img 归到 div),
+    // 而不是被纯装饰性的弱信号叶子(图标 img)截胡 → 录成空 <img> 无文本目标。
+    let el = target;
+    let bare = null; // 仅靠 cursor 命中的装饰性叶子, 作兜底
+    while (el && el.nodeType === 1) {
+      if (isInteractive(el)) {
+        if (isStrong(el) || !BARE_TAGS.has(el.tagName.toLowerCase())) return el;
+        if (!bare) bare = el;
+      }
+      el = el.parentElement;
+    }
+    return bare;
+  }
 
   function descOf(el) {
     if (!el || el.nodeType !== 1) return null;
@@ -52,7 +91,7 @@ RECORDER_JS = r"""(() => {
 
   document.addEventListener('click', (e) => {
     if (window.__agent_rec__.done) return;
-    const el = e.target && e.target.closest ? e.target.closest(TAGLIST) : null;
+    const el = nearestInteractive(e.target);
     if (!valid(el)) return;
     const d = descOf(el);
     if (d) window.__agent_rec__.events.push({ action: 'click', target: d });
@@ -130,6 +169,16 @@ PANEL_JS = """(() => {
     'font-size:12px;white-space:nowrap;';
   counter.textContent = '已录制 0 步';
 
+  const note = document.createElement('input');
+  note.id = '__agent_note__';
+  note.type = 'text';
+  note.placeholder = '给 Agent 的提示(可选)';
+  note.style.cssText = 'background:rgba(255,255,255,.92);color:#1a237e;border:0;border-radius:6px;' +
+    'padding:6px 10px;font-size:12px;flex:0 1 220px;min-width:120px;';
+  note.addEventListener('input', () => {
+    if (window.__agent_rec__) window.__agent_rec__.note = note.value;
+  });
+
   const exitBtn = document.createElement('button');
   exitBtn.id = '__agent_done_btn__';
   exitBtn.style.cssText = 'background:#43a047;color:#fff;border:0;border-radius:6px;' +
@@ -142,6 +191,7 @@ PANEL_JS = """(() => {
   bar.appendChild(badge);
   bar.appendChild(info);
   bar.appendChild(counter);
+  bar.appendChild(note);
   bar.appendChild(exitBtn);
   document.documentElement.appendChild(bar);
 
@@ -152,52 +202,19 @@ PANEL_JS = """(() => {
     counter.textContent = '已录制 ' + n + ' 步';
   }, 500);
 
-  // 闪烁标题, 让浏览器标签页在任务栏有视觉提示
-  const origTitle = document.title;
-  let flashOn = true;
-  const titleTimer = setInterval(() => {
-    document.title = flashOn ? '🚨 人工接管中 - ' + origTitle : origTitle;
-    flashOn = !flashOn;
-  }, 1000);
-
   exitBtn.addEventListener('click', () => {
     window.__agent_rec__.done = true;
     bar.style.background = '#37474f';
     exitBtn.textContent = '已退出';
     exitBtn.disabled = true;
-    // 停止闪烁, 恢复标题
-    clearInterval(titleTimer);
-    document.title = origTitle;
   });
 
   document.addEventListener('keydown', (e) => {
     if (e.ctrlKey && e.shiftKey && e.key === 'Enter') {
       window.__agent_rec__.done = true;
-      clearInterval(titleTimer);
-      document.title = origTitle;
     }
   }, true);
 })()"""
-
-# 标题闪烁 JS: 让浏览器标签页标题在原标题和提示之间交替闪烁, 吸引用户注意。
-# 通过 __INTERVAL__ 和 __MSG__ 占位符替换嵌入。
-TITLE_FLASH_JS = """(() => {
-  if (window.__agent_title_flasher__) return;
-  const orig = document.title;
-  const msg = __MSG__;
-  let show = true;
-  window.__agent_title_flasher__ = setInterval(() => {
-    if (window.__agent_rec__ && window.__agent_rec__.done) {
-      clearInterval(window.__agent_title_flasher__);
-      window.__agent_title_flasher__ = null;
-      document.title = orig;
-      return;
-    }
-    document.title = show ? msg : orig;
-    show = !show;
-  }, __INTERVAL__);
-})()"""
-
 
 def _same_target(a, b):
     if not a or not b:
@@ -316,12 +333,6 @@ class HumanInTheLoop:
 
         # 初始注入所有页面
         for p in list(self.browser.pages):
-            # 先立即启动标题闪烁, 不等面板注入
-            try:
-                flash_js = TITLE_FLASH_JS.replace("__MSG__", json.dumps("🤚 需要人工操作", ensure_ascii=False)).replace("__INTERVAL__", "1000")
-                await p.evaluate(flash_js)
-            except Exception:  # noqa: BLE001
-                pass
             await self._ensure(p, question, need_panel=True)
 
         steps, note = [], ""
@@ -408,7 +419,18 @@ class HumanInTheLoop:
                 break
             await asyncio.sleep(1)
 
-        # 清理所有页面的面板和标题闪烁, 避免混入后续快照
+        # 读取人工填写的提示(任一页面非空即采用)
+        for p in list(self.browser.pages):
+            if p.is_closed():
+                continue
+            try:
+                n = await p.evaluate("window.__agent_rec__ ? (window.__agent_rec__.note || '') : ''")
+                if n:
+                    note = n
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 清理所有页面的面板, 避免混入后续快照
         for p in list(self.browser.pages):
             if p.is_closed():
                 continue
@@ -416,10 +438,6 @@ class HumanInTheLoop:
                 await p.evaluate("""(() => {
                     const panel = document.getElementById('__agent_hitl_panel__');
                     if (panel) panel.remove();
-                    if (window.__agent_title_flasher__) {
-                        clearInterval(window.__agent_title_flasher__);
-                        window.__agent_title_flasher__ = null;
-                    }
                 })()""")
             except Exception:  # noqa: BLE001
                 pass

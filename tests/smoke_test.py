@@ -4,6 +4,7 @@
 2. HITL 录制: 模拟人工在页面里点击/输入/写提示/点完成按钮, 断言录制到 click/type 且 note 被读取。
 3. 记忆匹配: MemoryStore.save 后, 相似措辞的新任务能 find_best_match 命中。
 4. match_target 单元断言。
+5. li/div 选项(考试/问卷 A/B): 通用启发式收集, 进入快照、可点击; 导航 li(内含 a)去重; 选项 div 内含图标 img 时保留带文本的 div(不被空 img 顶掉)。
 
 运行: ./.venv/bin/python tests/smoke_test.py
 """
@@ -166,7 +167,78 @@ def test_memory():
     print("✔ 记忆匹配: 相似命中 / 无关拒绝")
 
 
-# ---------- 4. match_target 单元 ----------
+# ---------- 4. li / div 选项(考试/问卷 A/B) ----------
+
+async def test_generic_options(browser):
+    """回归: <li> 与 cursor:pointer 的 <div> 选项都进入快照并可点击; 导航 li(内含 a)去重。"""
+    html = """<!doctype html>
+<html lang="zh">
+<head><meta charset="utf-8"><title>模拟考试</title></head>
+<body>
+  <h1>科目一</h1>
+  <ul id="opts">
+    <li id="oA" class="opt">A. 红灯亮时</li>
+    <li id="oB" class="opt">B. 绿灯亮时</li>
+  </ul>
+  <div id="divopts">
+    <div id="dA" class="dopt" style="cursor:pointer">A. 起步前检查</div>
+    <div id="dB" class="dopt" style="cursor:pointer">B. 直接起步</div>
+  </div>
+  <div id="divopts2">
+    <div id="eA" class="eopt" style="cursor:pointer"><img src="circle.png" width="16" height="16" style="cursor:pointer">A. 带图标选项</div>
+    <div id="eB" class="eopt" style="cursor:pointer"><img src="circle.png" width="16" height="16" style="cursor:pointer">B. 带图标选项2</div>
+  </div>
+  <nav><ul id="nav"><li><a href="#">首页</a></li></ul></nav>
+  <div id="picked"></div>
+  <script>
+    document.querySelectorAll('#opts li, #divopts .dopt, #divopts2 .eopt').forEach(el => {
+      el.addEventListener('click', () => {
+        document.getElementById('picked').textContent = 'pick:' + el.id;
+      });
+    });
+  </script>
+</body>
+</html>"""
+    d = tempfile.mkdtemp(prefix="webagent_opts_")
+    p = os.path.join(d, "opts.html")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(html)
+    page = await browser.context.new_page()
+    browser.page = page
+    await page.goto(f"file://{p}", wait_until="domcontentloaded")
+    tools = ToolRunner(browser)
+    await tools.observe()
+    meta = tools.current_meta()
+
+    li_meta = [m for m in meta if m["tag"] == "li"]
+    assert any("红灯亮时" in m["text"] for m in li_meta), f"应收集到选项 li: {li_meta}"
+    assert not any("首页" in m["text"] for m in li_meta), f"导航 li(内含 a)不应刷屏: {li_meta}"
+
+    div_meta = [m for m in meta if m["tag"] == "div"]
+    assert any("起步前检查" in m["text"] for m in div_meta), f"应收集到 cursor:pointer 的 div 选项: {div_meta}"
+
+    # 点击 li 选项
+    idx_li = next(i for i, m in enumerate(meta) if m["tag"] == "li" and "红灯亮时" in m["text"])
+    await tools.run("click", {"index": idx_li})
+    assert await page.evaluate("document.getElementById('picked').textContent") == "pick:oA"
+    # 点击 div 选项
+    idx_div = next(i for i, m in enumerate(meta) if m["tag"] == "div" and "起步前检查" in m["text"])
+    await tools.run("click", {"index": idx_div})
+    assert await page.evaluate("document.getElementById('picked').textContent") == "pick:dA"
+
+    # 选项 div 内含 cursor:pointer 的图标 img: 应保留带文本的 div, 不能被空 <img> 顶掉
+    eopt_meta = [m for m in meta if m["tag"] == "div" and "带图标选项" in m["text"]]
+    assert any("带图标选项" in m["text"] for m in eopt_meta), f"选项 div(内含 img)应收集到: {eopt_meta}"
+    assert not any(m["tag"] == "img" for m in meta), f"装饰性 img 不应单独进快照: {[m for m in meta if m['tag'] == 'img']}"
+    idx_e = next(i for i, m in enumerate(meta) if m["tag"] == "div" and "带图标选项" in m["text"])
+    await tools.run("click", {"index": idx_e})
+    assert await page.evaluate("document.getElementById('picked').textContent") == "pick:eA"
+
+    await page.close()
+    print("✔ li/div 选项: 均进入快照并可点击; 导航 li(含 a)被去重")
+
+
+# ---------- 5. match_target 单元 ----------
 
 def test_match_target_unit():
     meta = [
@@ -189,6 +261,7 @@ async def main():
         await test_hitl(browser)
         test_memory()
         test_match_target_unit()
+        await test_generic_options(browser)
     finally:
         await browser.close()
     print("\n===== SMOKE PASS =====")

@@ -98,11 +98,26 @@ class ToolRunner:
         self._handles = [h for _, _, h in all_data]
         # 直接用 page 对象映射 handle, 无需 URL 匹配
         self._handle_map = {p: h for p, _, h in all_data}
-        self._data = all_data[0][1] if all_data else None
-        self._handle = all_data[0][2] if all_data else None
+        # 主数据/句柄取当前活动页(browser.page), 兜底取第一个。
+        # 注意: 不能用 all_data[0] —— pages 里有开局空白页/历史弹窗时它可能不是活动页。
+        self._data, self._handle = self._pick_primary(all_data)
         # 渲染: 用 page.url 作为标签
         render_data = [(p.url, d) for p, d, _ in all_data]
         return render_observation(render_data)
+
+    def _pick_primary(self, all_data):
+        """从 snapshot_all 结果里挑"主"数据/句柄: 优先当前活动页(browser.page)。
+
+        all_data 顺序由 browser.pages 决定, 前面可能有开局空白页/已关闭但未清理的页;
+        而 current_meta/descriptor_for/默认动作(不带 target_page 的 _eval)都走 _data/_handle,
+        它们必须对应 agent 正在操作的页面, 否则回放 match_target 会拿到空快照。
+        """
+        if not all_data:
+            return None, None
+        for p, d, h in all_data:
+            if p is self.browser.page:
+                return d, h
+        return all_data[0][1], all_data[0][2]
 
     def current_meta(self):
         """当前快照的元素元信息列表(供 replay 语义匹配)。"""
@@ -127,7 +142,9 @@ class ToolRunner:
             return await handle.evaluate(fn_js, arg)
         except Exception:  # noqa: BLE001
             await self.observe()
-            return await self._handle.evaluate(fn_js, arg)
+            # 重试同样按 target_page 路由, 不能固定落到主页面句柄上
+            handle = self._handle_map.get(target_page, self._handle) if target_page else self._handle
+            return await handle.evaluate(fn_js, arg)
 
     async def run(self, name, args):
         """执行工具, 返回给 LLM 的状态文本(不含快照, 快照由 Agent Loop 每轮追加)。"""
@@ -250,8 +267,7 @@ class ToolRunner:
         self._page_map, all_data = await self.browser.snapshot_all()
         self._handles = [h for _, _, h in all_data]
         self._handle_map = {p: h for p, _, h in all_data}
-        self._handle = all_data[0][2] if all_data else None
-        self._data = all_data[0][1] if all_data else None
+        self._data, self._handle = self._pick_primary(all_data)
         parts = []
         for page, data, _ in all_data:
             parts.append(f"[页面: {page.url}]\n{data['text']}")

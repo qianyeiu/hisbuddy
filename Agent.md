@@ -42,6 +42,7 @@ LLM 从快照里挑 `[index]`，动作 JS 在页面里对 `els[index]` 操作，
 1. `COLLECT_JS` 在页面里用 `page.evaluate_handle` 执行，返回 `{ els, meta, url, title, text }`：
    - `els`：真实 DOM 元素数组，**由 JSHandle 持有、留在浏览器侧**，动作按 index 定位用；
    - `meta`：纯对象元信息（tag、attrs、文本），序列化到 Python 渲染给 LLM。
+   - 可交互元素用**通用启发式**收集，而非白名单枚举：强信号（内建交互标签 `a/button/input/…/li`、交互 `role`、内联 `onclick` 等事件、`tabindex`、`contenteditable`）＋ 弱信号（计算样式 `cursor:pointer/hand`，覆盖 Vue/React 自定义 `<div>` 选项）。去重：**强信号子孙顶替祖先**（`li>a` 留 `a`、`div>button` 留 `button`），**弱信号装饰性子孙不顶替**（如 `div.option>img` 里的图标 img 不顶掉带文本的选项 div），避免导航条/图标重复刷屏、也不丢文本选项。
 2. 每个工具动作执行后，`agent.py` 的下一轮迭代会重新 `observe()` 收集最新快照 —— **index 只在当轮有效**，动作之间页面可能已经变化。
 3. 输入框用原生 value setter + 派发 `input/change`，兼容 React/Vue 受控组件；密码框的 value 不会写进快照。
 

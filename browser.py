@@ -13,20 +13,67 @@ from playwright.async_api import async_playwright
 #   els  真实 DOM 元素数组，动作 JS 按 index 定位用（handle 持有，不序列化到 Python）；
 #   meta 纯对象元信息，用于渲染给 LLM。
 COLLECT_JS = r"""() => {
-  const TAGS = [
-    'a', 'button', 'input', 'select', 'textarea', 'summary', 'label',
-    '[role="button"]', '[role="link"]', '[role="option"]', '[role="checkbox"]',
-    '[onclick]', '[contenteditable="true"]', '[tabindex]'
-  ].join(', ');
-  const els = [...document.querySelectorAll(TAGS)].filter(el => {
+  // 通用可交互元素启发式(不再靠白名单枚举标签, 而是按信号判断):
+  //   强信号 — 内建交互标签 / 交互 role / 内联事件 / tabindex>=0 / contenteditable;
+  //   弱信号 — 计算样式 cursor:pointer/hand(自定义 div/li/span 组件, 如考试/问卷选项)。
+  //   去重 — 只保留"没有可交互子孙"的最小元素: li>a 只留 a、div>button 只留 button,
+  //          纯文本选项 li/div(自身无交互子孙)保留。
+  const INTERACTIVE_TAGS = new Set([
+    'a', 'button', 'input', 'select', 'textarea', 'summary', 'label', 'li',
+  ]);
+  const INTERACTIVE_ROLES = new Set([
+    'button', 'link', 'option', 'checkbox', 'radio', 'menuitem', 'menuitemcheckbox',
+    'menuitemradio', 'tab', 'switch', 'combobox', 'textbox', 'searchbox', 'listbox',
+    'slider', 'spinbutton', 'treeitem', 'gridcell',
+  ]);
+  const INLINE_EVENTS = [
+    'onclick', 'onmousedown', 'onmouseup', 'onkeydown', 'onkeypress',
+    'oninput', 'onchange', 'onfocus', 'ontouchstart',
+  ];
+  const isStrong = (el) => {
+    if (INTERACTIVE_TAGS.has(el.tagName.toLowerCase())) return true;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (INTERACTIVE_ROLES.has(role)) return true;
+    for (const ev of INLINE_EVENTS) {
+      if (el.hasAttribute(ev)) return true;
+    }
+    const ti = el.getAttribute('tabindex');
+    if (ti !== null && parseInt(ti, 10) >= 0) return true;
+    if (el.isContentEditable) return true;
+    return false;
+  };
+  const all = [...document.querySelectorAll('body *')];
+  const cand = all.filter(el => {
     if (el.closest && el.closest('#__agent_hitl_panel__')) return false; // 人工介入面板不混入快照
     const r = el.getBoundingClientRect();
     if (r.width < 5 || r.height < 5) return false;
     const cs = getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden') return false;
     if (el.disabled) return false;
-    return true;
+    return isStrong(el) || cs.cursor === 'pointer' || cs.cursor === 'hand';
   });
+  // 去重: 相邻候选保留"最小"的那个(文档序父先子后, 用栈 O(n) 完成)。
+  //   祖先 vs 强信号子孙(如 li>a / div>button): 子孙更具体, 保留子孙;
+  //   祖先 vs 弱信号子孙(仅 cursor:pointer 的装饰性元素, 如 div.option>img):
+  //     弱子孙不是真正独立的可交互目标, 保留祖先 —— 否则考试选项 div 会被里面的
+  //     图标 img 顶掉, 快照里只剩空 <img> 而无文本选项。
+  const els = [];
+  const pending = [];
+  for (const el of cand) {
+    while (pending.length && !pending[pending.length - 1].contains(el)) {
+      els.push(pending.pop()); // 离开该祖先的候选 → 最终保留
+    }
+    if (pending.length) {
+      if (isStrong(el)) {
+        pending.pop(); // 强信号子孙更具体 → 丢弃祖先候选, 改留子孙
+        pending.push(el);
+      }
+      // 弱信号子孙: 祖先候选已覆盖, 跳过
+    } else {
+      pending.push(el);
+    }
+  }
+  while (pending.length) els.push(pending.pop());
   const meta = els.map(el => {
     const tag = el.tagName.toLowerCase();
     const attrs = {};
