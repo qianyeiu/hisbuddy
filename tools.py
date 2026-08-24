@@ -109,8 +109,8 @@ class ToolRunner:
         """从 snapshot_all 结果里挑"主"数据/句柄: 优先当前活动页(browser.page)。
 
         all_data 顺序由 browser.pages 决定, 前面可能有开局空白页/已关闭但未清理的页;
-        而 current_meta/descriptor_for/默认动作(不带 target_page 的 _eval)都走 _data/_handle,
-        它们必须对应 agent 正在操作的页面, 否则回放 match_target 会拿到空快照。
+        而 current_meta/descriptor_for/current_url/默认动作(不带 target_page 的 _eval)都走 _data/_handle,
+        它们必须对应 agent 正在操作的页面, 否则语义录制/采集会拿到错误的页面对应。
         """
         if not all_data:
             return None, None
@@ -119,9 +119,35 @@ class ToolRunner:
                 return d, h
         return all_data[0][1], all_data[0][2]
 
+    def observation_signature(self):
+        """当前快照的稳定签名, 供循环层判断页面是否真的发生了变化。
+
+        observe() 之后调用。内容 = URL + 标题 + 各交互元素 (tag, text, attrs) + 页面文本前 300 字符。
+        交互元素能反映结构性变化(选项消失/新按钮出现), 文本节选能反映标签页切换等内容变化;
+        只取前 300 字符避免实时时钟/计数等高频抖动导致永远判为"有变化"。
+        """
+        d = self._data or {}
+        parts = [str(d.get("url", "")), str(d.get("title", ""))]
+        for m in d.get("meta", []):
+            parts.append("|".join([
+                str(m.get("tag", "")),
+                str(m.get("text", "")),
+                repr(sorted((m.get("attrs") or {}).items())),
+            ]))
+        parts.append((d.get("text", "") or "").replace("\n", " ")[:300])
+        return hash(tuple(parts))
+
     def current_meta(self):
-        """当前快照的元素元信息列表(供 replay 语义匹配)。"""
+        """当前快照的元素元信息列表(供语义录制/测试用)。"""
         return (self._data or {}).get("meta", [])
+
+    def current_url(self):
+        """当前主页面(浏览器活动页)的 URL, 供知识图采集。observe() 之后有效。"""
+        return (self._data or {}).get("url", "")
+
+    def current_title(self):
+        """当前主页面标题, 供知识图采集。observe() 之后有效。"""
+        return (self._data or {}).get("title", "")
 
     def descriptor_for(self, index):
         """index → 语义 descriptor(供 trace 录制)。读当前快照, 不重新收集。"""

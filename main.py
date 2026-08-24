@@ -16,7 +16,7 @@ load_dotenv(override=True)
 # ==================== 任务配置(调试时直接改这里) ====================
 
 # 任务描述: 自然语言告诉 agent 做什么
-TASK = "帮我进行驾照科目一易错题考试，考试地址是https://mnks.jxedt.com/ckm1/yct/"
+TASK = "帮我进行驾照科目一易错题考试，答对5道题就算完成任务"
 
 # 可选: 开始任务前先打开该网址
 START_URL = None  # 例如 "https://example.com"
@@ -24,19 +24,28 @@ START_URL = None  # 例如 "https://example.com"
 # 是否显示浏览器窗口(否则 headless 后台运行)
 HEADED = True
 
-# 最大操作步数
+# 最大操作步数(到顶也走总结收尾, 不会生硬中断)
 MAX_STEPS = 500
+
+# 空转收尾阈值(见 Agent.md 任务结束机制):
+#   停滞分: 活跃动作(click/type/select/enter/goto)做了但页面状态没变 +2, 查看(scroll/read_text) +1
+#   STALL_HINT 达到后给模型注入一条提示(已完成就 done, 否则换有效操作)
+#   STALL_STOP 提示后仍空转至此值 → 强制收尾并让模型输出最终总结
+STALL_HINT = 6
+STALL_STOP = 10
 
 # cookie/登录态文件路径(存在则复用, 结束时保存)
 LOGIN_STATE = None  # 例如 "session.json"
 
-# --- 任务记忆与人工介入 ---
-# 是否启用任务记忆(完成/中断时落盘 MEMORY_DIR, 下次相似任务自动回放)
+# --- 网页知识图记忆(见 Agent.md / memory.py) ---
+# 是否启用记忆: 新请求时意图检索注入相关网页知识, 任务结束时 LLM 抽取总结写入知识图
 ENABLE_MEMORY = True
-# 记忆文件目录
+# 知识图文件目录(存 <dir>/knowledge.json)
 MEMORY_DIR = "memories"
-# 匹配到记忆时, 是否每次先在终端询问确认再自动执行
-REPLAY_CONFIRM = True
+# 检索注入的网页知识条数(topK)
+TOP_K = 3
+# 任务结束后是否用 LLM 抽取页面知识(失败会退化为只存原始证据, 不影响任务)
+EXTRACT_KNOWLEDGE = True
 
 
 def main():
@@ -73,7 +82,10 @@ def main():
                 schemas=TOOL_SCHEMAS,
                 max_steps=MAX_STEPS,
                 memory_dir=MEMORY_DIR if ENABLE_MEMORY else None,
-                replay_confirm=REPLAY_CONFIRM,
+                top_k=TOP_K,
+                knowledge_extract=EXTRACT_KNOWLEDGE,
+                stall_hint=STALL_HINT,
+                stall_stop=STALL_STOP,
             )
             answer = await agent.run(TASK)
             print("\n===== 最终结果 =====")

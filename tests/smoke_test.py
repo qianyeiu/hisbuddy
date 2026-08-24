@@ -1,10 +1,11 @@
 """本地冒烟测试(不需要真实平台 / 不需要 LLM key):
 
-1. 回放: 语义 trace 确定性执行导航+选择, 在第一个 type 处暂停; 剩余 type+提交链路可用工具直接跑通。
-2. HITL 录制: 模拟人工在页面里点击/输入/写提示/点完成按钮, 断言录制到 click/type 且 note 被读取。
-3. 记忆匹配: MemoryStore.save 后, 相似措辞的新任务能 find_best_match 命中。
-4. match_target 单元断言。
-5. li/div 选项(考试/问卷 A/B): 通用启发式收集, 进入快照、可点击; 导航 li(内含 a)去重; 选项 div 内含图标 img 时保留带文本的 div(不被空 img 顶掉)。
+1. HITL 录制: 模拟人工在页面里点击/输入/写提示/点完成按钮, 断言录制到 click/type 且 note 被读取。
+2. 网页知识图(纯单元): 节点归并(归一化 URL)、导航边、topK 检索命中/无关拒绝、注入渲染。
+3. HITL → 记忆: 人工介入的步骤与 note 落入网页节点的证据(human_steps/human_note)。
+4. li/div 选项(考试/问卷 A/B): 通用启发式收集, 进入快照、可点击; 导航 li(内含 a)去重;
+   选项 div 内含图标 img 时保留带文本的 div(不被空 img 顶掉)。
+5. 任务结束机制: 模型直接 done 正常返回; 持续死操作时循环层注入提示并强制收尾(不空转)。
 
 运行: ./.venv/bin/python tests/smoke_test.py
 """
@@ -16,11 +17,12 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from agent import BrowserAgent  # noqa: E402
 from browser import Browser  # noqa: E402
 from hitl import HumanInTheLoop  # noqa: E402
-from memory import MemoryStore  # noqa: E402
-from replay import ReplayEngine, match_target  # noqa: E402
-from tools import ToolRunner  # noqa: E402
+from memory import KnowledgeGraph  # noqa: E402
+from prompts import SYSTEM_PROMPT  # noqa: E402
+from tools import TOOL_SCHEMAS, ToolRunner  # noqa: E402
 
 FIXTURE = """<!doctype html>
 <html lang="zh">
@@ -75,49 +77,7 @@ def write_fixture():
     return f"file://{p}"
 
 
-# ---------- 1. 回放 ----------
-
-async def test_replay(browser):
-    url = write_fixture()
-    page = await browser.context.new_page()
-    browser.page = page
-    tools = ToolRunner(browser)
-
-    trace = [
-        {"action": "goto", "url": url},
-        {"action": "click", "target": {"tag": "a", "attrs": {"href": "#"}, "text": "项目A"}},
-        {"action": "click", "target": {"tag": "a", "attrs": {"href": "#"}, "text": "模块-支付"}},
-        {"action": "type", "target": {"tag": "input", "attrs": {"placeholder": "需求标题"}, "text": ""},
-         "value": "增加支付回调"},
-        {"action": "click", "target": {"tag": "button", "attrs": {}, "text": "提交需求"}},
-    ]
-    engine = ReplayEngine(browser, tools)
-    result = await engine.try_replay(trace)
-    assert result.ok and result.pause_at_type and result.done == 3, result
-
-    # 导航/选择已自动执行: 表单可见, 下拉选中模块-支付
-    select_val = await page.evaluate("document.getElementById('module').value")
-    assert select_val == "模块-支付", f"select={select_val}"
-    form_visible = await page.evaluate("document.getElementById('form').style.display")
-    assert form_visible == "block", f"form={form_visible}"
-
-    # 剩余 type+submit 链路(LLM 接手后的等价操作)验证
-    await tools.observe()
-    meta = tools.current_meta()
-    idx_title = match_target(meta, {"tag": "input", "attrs": {"placeholder": "需求标题"}, "text": ""})
-    assert idx_title is not None, "找不到标题输入框"
-    await tools.run("type_text", {"index": idx_title, "text": "增加支付回调"})
-    idx_submit = match_target(meta, {"tag": "button", "attrs": {}, "text": "提交需求"})
-    assert idx_submit is not None, "找不到提交按钮"
-    await tools.run("click", {"index": idx_submit})
-    res = await page.evaluate("document.getElementById('result').textContent")
-    assert "已提交: 增加支付回调" in res, f"result={res}"
-
-    await page.close()
-    print("✔ 回放: 导航+选择自动执行, type 暂停, 剩余链路跑通")
-
-
-# ---------- 2. HITL 录制 ----------
+# ---------- 1. HITL 录制 ----------
 
 async def test_hitl(browser):
     url = write_fixture()
@@ -150,21 +110,117 @@ async def test_hitl(browser):
     print("✔ HITL: 人工点击/输入被录制, 提示 note 被读取")
 
 
-# ---------- 3. 记忆匹配 ----------
+# ---------- 2. 网页知识图(单元) ----------
 
-def test_memory():
-    with tempfile.TemporaryDirectory(prefix="webagent_mem_") as d:
-        store = MemoryStore(d)
-        store.save("在需求平台为项目A的模块-支付增加需求",
-                   [{"action": "goto", "url": "https://x"}], complete=True)
-        m = store.find_best_match("帮我在需求平台为项目A增加需求")
-        assert m is not None, "相似任务应命中记忆"
-        assert m["score"] >= 0.5, m["score"]
-        assert m["complete"] is True
-        # 完全无关任务不应命中
-        m2 = store.find_best_match("查询今天的天气")
-        assert m2 is None, "无关任务不应命中"
-    print("✔ 记忆匹配: 相似命中 / 无关拒绝")
+def test_knowledge_graph():
+    with tempfile.TemporaryDirectory(prefix="webagent_kg_") as d:
+        g = KnowledgeGraph(d)
+        g.upsert_node("https://mnks.jxedt.com/ckm1/yct/", title="科目一易错题",
+                      purpose="驾照科目一易错题模拟考试",
+                      when_use="用户需要练习科目一易错题/参加模拟考试时",
+                      how_to=["进入后直接开始答题", "点选选项即作答, 自动跳下一题", "答对5题即完成"],
+                      task="驾照科目一易错题考试")
+        # 归一化: 同页带跟踪参数/锚点归并到同一节点
+        g.upsert_node("https://mnks.jxedt.com/ckm1/yct/?utm_source=x#top",
+                      title="科目一易错题", task="再次考试")
+        assert len(g.nodes) == 1, f"应归并为一个节点: {g.nodes.keys()}"
+        node = list(g.nodes.values())[0]
+        assert node["visit_count"] == 2, node["visit_count"]
+        # 导航边 + 证据(被导航的入口页也是节点, 供关联展开)
+        g.upsert_node("https://www.jxedt.com/", title="驾考宝典",
+                      purpose="驾考学习/报名主站", when_use="开始驾考相关操作时",
+                      how_to=["从这里进入各考试/学习入口"], task="驾照科目一易错题考试")
+        g.add_edge("https://www.jxedt.com/", "https://mnks.jxedt.com/ckm1/yct/")
+        g.add_evidence("https://mnks.jxedt.com/ckm1/yct/?utm_source=y",
+                       human_steps=[{"action": "click", "target": {"tag": "div", "text": "A. 违章行为"}}],
+                       human_note="注意自动跳题")
+        g.save()
+
+        # 落盘/加载一致
+        g2 = KnowledgeGraph(d).load()
+        assert len(g2.nodes) == 2 and len(g2.edges) == 1, (g2.nodes, g2.edges)
+        assert g2.nodes["https://mnks.jxedt.com/ckm1/yct/"]["evidence"]["human_note"] == "注意自动跳题"
+
+        # 检索: 相关任务命中
+        feats = {"intent": "考驾照科目一易错题", "keywords": ["考试", "驾照"],
+                 "entities": [], "task_type": "exam", "url_hints": ["mnks.jxedt.com"]}
+        top = g2.retrieve_topk(feats, "帮我考驾照科目一易错题", k=3)
+        assert top and top[0][1]["url"].startswith("https://mnks.jxedt.com"), top
+
+        # 无关任务拒绝
+        top_bad = g2.retrieve_topk({}, "查询今天的天气怎么样", k=3)
+        assert not top_bad, f"无关任务不应命中: {top_bad}"
+
+        # 注入渲染
+        txt = g2.render_knowledge(top)
+        assert "用途" in txt and "怎么做" in txt and "关联" in txt, txt
+        assert "mnks.jxedt.com" in txt and "驾照科目一易错题模拟考试" in txt, txt
+    print("✔ 知识图: 节点归并 / 边 / topK 检索 / 注入渲染正确")
+
+
+# ---------- 3. 空白页不入知识图 ----------
+
+async def test_no_blank_page_recorded(browser):
+    """浏览器内部页(about:blank)不应成为知识图节点。"""
+    page = await browser.context.new_page()
+    browser.page = page
+    tools = ToolRunner(browser)
+    with tempfile.TemporaryDirectory(prefix="webagent_blank_") as d:
+        agent = BrowserAgent(browser, FakeLLM(script=[("done", '{"answer":"ok"}')]),
+                             "fake", tools, TOOL_SCHEMAS, max_steps=5, memory_dir=d)
+        # 手工初始化采集器(等价于 agent.run() 里的初始化)
+        agent._graph = KnowledgeGraph(d).load()
+        agent._rec = {"pages": {}, "order": [], "edges": [],
+                      "current_key": None, "prev_key": None}
+        await tools.observe()
+        assert tools.current_url().startswith("about:"), tools.current_url()
+        agent._record_page()
+        assert not agent._rec["order"], f"空白页不应入图: {agent._rec['order']}"
+        # 也不应成为导航起点
+        assert agent._rec["prev_key"] is None
+    await page.close()
+    print("✔ 空白页: about:blank 不建节点、不作导航起点")
+
+
+# ---------- 4. HITL → 网页知识图证据 ----------
+
+async def test_hitl_memory_feed(browser):
+    """人工介入的步骤与 note 应落入网页节点的 human_steps/human_note(理解用户行为)。"""
+    url = write_fixture()
+    page = await browser.context.new_page()
+    browser.page = page
+    await page.goto(url, wait_until="domcontentloaded")
+    tools = ToolRunner(browser, hitl=HumanInTheLoop(browser, terminal_fallback=False))
+
+    async def human():
+        await asyncio.sleep(0.8)  # 等接管面板注入
+        await page.locator("a.project", has_text="项目A").click()
+        await page.fill("#req-title", "测试需求")
+        await page.fill("#__agent_note__", "请提交")
+        await page.click("#__agent_done_btn__")
+
+    with tempfile.TemporaryDirectory(prefix="webagent_hitl_mem_") as d:
+        # 脚本: 先 ask_human(人工介入), 再 done。抽取时 FakeLLM 返回非 JSON → 只存原始证据。
+        fake = FakeLLM(script=[
+            ("ask_human", '{"question":"请选择需求对应的项目"}'),
+            ("done", '{"answer":"完成"}'),
+        ])
+        agent = BrowserAgent(browser, fake, "fake", tools, TOOL_SCHEMAS,
+                             max_steps=10, memory_dir=d)
+        t = asyncio.ensure_future(human())
+        ans = await agent.run("在需求平台增加需求")
+        await t
+        assert ans == "完成", ans
+
+        g = KnowledgeGraph(d).load()
+        assert len(g.nodes) == 1, f"应只访问一个页面: {g.nodes.keys()}"
+        node = list(g.nodes.values())[0]
+        acts = [s["action"] for s in node["evidence"]["human_steps"]]
+        assert "click" in acts and "type" in acts, f"human_steps={acts}"
+        assert node["evidence"]["human_note"] == "请提交", node["evidence"]["human_note"]
+        assert node["visit_count"] >= 1
+    await page.close()
+    print("✔ HITL 记忆: 人工步骤 + note 落入网页节点证据")
 
 
 # ---------- 4. li / div 选项(考试/问卷 A/B) ----------
@@ -238,18 +294,91 @@ async def test_generic_options(browser):
     print("✔ li/div 选项: 均进入快照并可点击; 导航 li(含 a)被去重")
 
 
-# ---------- 5. match_target 单元 ----------
+# ---------- 5. 任务结束机制(停滞检测 + 优雅收尾) ----------
 
-def test_match_target_unit():
-    meta = [
-        {"tag": "a", "attrs": {"href": "#"}, "text": "项目A"},
-        {"tag": "a", "attrs": {"href": "#"}, "text": "项目B"},
-        {"tag": "input", "attrs": {"placeholder": "需求标题", "id": "req-title"}, "text": ""},
-    ]
-    assert match_target(meta, {"tag": "a", "attrs": {}, "text": "项目A"}) == 0
-    assert match_target(meta, {"tag": "input", "attrs": {"placeholder": "需求标题"}, "text": ""}) == 2
-    assert match_target(meta, {"tag": "a", "attrs": {}, "text": "不存在的项目"}) is None
-    print("✔ match_target: 文本/属性匹配与拒绝正确")
+class FakeLLM:
+    """脚本化 LLM: 驱动 BrowserAgent._loop 测结束机制, 不碰真实 API。
+
+    - script: 一次性 tool_call 序列 [(name, args_json), ...], 依次弹出;
+    - repeat_call: (name, args_json), 每次循环都返回(模拟模型空转);
+    - 收到 tool_choice='none'(收尾总结)时返回 finalize_answer 文本。
+    """
+
+    def __init__(self, finalize_answer="(无总结)", script=None, repeat_call=None):
+        import types
+        self._finalize_answer = finalize_answer
+        self._script = list(script or [])
+        self._repeat = repeat_call
+        self.calls = 0  # create 调用次数
+        self.chat = types.SimpleNamespace(
+            completions=types.SimpleNamespace(create=self._create))
+
+    @staticmethod
+    def _resp(tool_calls=None, content=None):
+        import types
+        tc = None
+        if tool_calls:
+            tc = [types.SimpleNamespace(
+                id=f"c{i}", type="function",
+                function=types.SimpleNamespace(name=n, arguments=a))
+                for i, (n, a) in enumerate(tool_calls)]
+        msg = types.SimpleNamespace(tool_calls=tc, content=content)
+
+        def _dump(exclude_none=False):
+            d = {}
+            if content is not None:
+                d["content"] = content
+            if tc:
+                d["tool_calls"] = [{"id": t.id, "type": "function",
+                                    "function": {"name": t.function.name,
+                                                 "arguments": t.function.arguments}}
+                                   for t in tc]
+            return d
+        msg.model_dump = _dump
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+    async def _create(self, **kw):
+        self.calls += 1
+        if kw.get("tool_choice") == "none":
+            return self._resp(content=self._finalize_answer)
+        if self._script:
+            return self._resp(tool_calls=[self._script.pop(0)])
+        if self._repeat:
+            return self._resp(tool_calls=[self._repeat])
+        return self._resp(content="(脚本耗尽, 无更多操作)")
+
+
+async def test_loop_stall_guard(browser):
+    """结束机制: 模型直接 done 正常返回; 持续死操作被提示并强制收尾, 不空转。"""
+    page = await browser.context.new_page()
+    browser.page = page
+    tools = ToolRunner(browser)
+    seed = [{"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": "测试任务"}]
+
+    # 1) 模型直接调 done → 正常返回, 一次调用即结束
+    fake_ok = FakeLLM(script=[("done", '{"answer":"完成"}')])
+    agent_ok = BrowserAgent(browser, fake_ok, "fake", tools, TOOL_SCHEMAS,
+                            max_steps=10, memory_dir=None)
+    ans_ok, complete = await agent_ok._loop("测试任务", [dict(m) for m in seed], max_steps=10)
+    assert ans_ok == "完成", ans_ok
+    assert complete is True
+    assert fake_ok.calls == 1, fake_ok.calls
+
+    # 2) 持续对不存在的 index 发 click(页面无变化) → 注入提示后强制收尾, 返回总结
+    fake_stall = FakeLLM(repeat_call=("click", '{"index": 999}'),
+                         finalize_answer="总结: 已完成作答, 卡在找不到元素")
+    agent_stall = BrowserAgent(browser, fake_stall, "fake", tools, TOOL_SCHEMAS,
+                               max_steps=100, memory_dir=None)
+    ans_stall, complete_stall = await agent_stall._loop("考试任务", [dict(m) for m in seed],
+                                                        max_steps=100)
+    assert "总结" in ans_stall, ans_stall
+    assert complete_stall is False
+    # 默认阈值 6/10: 约 5 次死操作即强制收尾, 调用次数远小于 max_steps
+    assert fake_stall.calls < 20, f"应被强制收尾而非空转: {fake_stall.calls} 次调用"
+
+    await page.close()
+    print("✔ 结束机制: 直接 done 正常返回; 死操作被提示并强制收尾(不空转)")
 
 
 async def main():
@@ -257,11 +386,12 @@ async def main():
     await browser.start()
     print(f"浏览器启动: {browser.launched_via}")
     try:
-        await test_replay(browser)
         await test_hitl(browser)
-        test_memory()
-        test_match_target_unit()
+        test_knowledge_graph()
+        await test_no_blank_page_recorded(browser)
+        await test_hitl_memory_feed(browser)
         await test_generic_options(browser)
+        await test_loop_stall_guard(browser)
     finally:
         await browser.close()
     print("\n===== SMOKE PASS =====")

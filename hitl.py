@@ -6,7 +6,7 @@
 2. 轮询采集 `window.__agent_rec__.events` 里的语义步骤(点击/输入/选择/回车/跳转),
    直到人工点击退出按钮 / 按 Ctrl+Shift+Enter / 终端输入 continue。
 
-步骤统一为语义格式(与 agent 动作共用), 便于 memory 落盘与 replay 回放:
+步骤统一为语义格式(与 agent 动作共用), 便于落入网页知识图的证据/抽取:
   {"action": "click",  "target": {tag, attrs, text}}
   {"action": "type",   "target": {...}, "value": "..."}
   {"action": "select", "target": {...}, "value": "选项文本"}

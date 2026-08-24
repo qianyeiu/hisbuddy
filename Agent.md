@@ -30,12 +30,11 @@ LLM 从快照里挑 `[index]`，动作 JS 在页面里对 `els[index]` 操作，
 |---|---|
 | `main.py` | 入口：顶部「任务配置」常量区改值即可运行（便于打断点调试），`load_dotenv(override=True)` 读配置、组装各组件（含 HITL、记忆开关）、打印结果、保存登录态 |
 | `browser.py` | 浏览器启动（`channel="chrome"` 兜底）、`COLLECT_JS` 提取可交互元素快照（排除人工介入面板）、`render_observation` 渲染 |
-| `tools.py` | 9 个工具的 JSON schema + `ToolRunner` 执行器（JSHandle 按 index 操作真实 DOM）；`ask_human` 调 HITL 录制人工操作；`current_meta/descriptor_for` 供回放/录 trace 用 |
-| `agent.py` | Agent Loop：刷新快照 → 调 LLM → 执行工具 → 追加结果；先试记忆回放；把每个动作与人工操作录成语义 trace 存记忆 |
+| `tools.py` | 9 个工具的 JSON schema + `ToolRunner` 执行器（JSHandle 按 index 操作真实 DOM）；`ask_human` 调 HITL 录制人工操作；`current_meta/descriptor_for` 供语义录制用 |
+| `agent.py` | Agent Loop：刷新快照 → 调 LLM → 执行工具 → 追加结果；请求时意图分析→topK 检索注入网页知识，任务中采集页面/动作/人工介入，结束时 LLM 抽取总结写入知识图 |
 | `prompts.py` | system prompt：元素引用规则、登录/表单/抓取流程、`ask_human` 介入规则、done 收尾 |
-| `hitl.py` | 人工介入：注入页面录制 JS + 完成面板，轮询采集人工的点击/输入/下拉/回车/跳转为语义步骤 |
-| `memory.py` | 任务记忆：语义 trace 落盘 JSON、按核心意图（首句）做相似度匹配 |
-| `replay.py` | 记忆回放：语义目标→当前快照 index 打分匹配，确定性执行导航/选择步骤，遇第一个填内容步骤交给 LLM |
+| `hitl.py` | 人工介入：注入页面录制 JS + 完成面板，轮询采集人工的点击/输入/下拉/回车/跳转为语义步骤（成为网页知识里"用户行为"的原始素材） |
+| `memory.py` | 网页知识图：节点=网页（归一化 URL 归并）、边=网页间关联；topK 意图检索 + 渲染注入文本 |
 
 ## 页面状态机制（关键）
 
@@ -61,8 +60,16 @@ for step in range(max_steps):
 ```
 
 - 工具执行结果即使失败也作为文本回给 LLM，让它自己调整策略（改 index、换工具、读页面）。
-- `max_steps` 默认 20，兜底防止无限循环。
-- 每次观察的文本节选默认截断到 8000 字符、元素最多显示 60 个，控制上下文膨胀。
+- `max_steps` 兜底防止无限循环，到顶也走总结收尾（见下），不会生硬中断。
+- 每次观察的文本节选默认截断到 8000 字符、元素最多显示 200 个，控制上下文膨胀。
+
+### 任务结束机制（三层）
+
+任务结束不只看模型是否主动调 `done`，循环层有兜底（`agent.py::_loop`）：
+
+1. **提示词（完成即停）**：system prompt 明确通用结束信号——目标达成（考试已完成 / 表单提交成功 / 数据取全 / 登录成功 / 页面出现"已完成、已交卷、成绩、提交成功"等信号）立即 `done(answer)`；发现自己重复操作或无进展时也视为到头。
+2. **循环层停滞检测**：每轮对快照算**观察签名**（URL + 标题 + 交互元素摘要 + 文本前 300 字符）。上一轮动作后签名未变则累计**停滞分**——活跃动作（click/type/select/enter/goto）+2、查看动作（scroll/read_text）+1，签名一变即归零（`ask_human` 后重置）。停滞分到 `STALL_HINT`（默认 6）注入一条系统提示提醒模型（已完成则 done，否则换有效操作）；翻页类合法任务签名每次变化，不会误判。
+3. **优雅收尾**：提示后仍空转到 `STALL_STOP`（默认 10），或达到 `max_steps` 时，做一次**无工具** LLM 调用让模型总结当前成果作为最终答案（而非生硬中断），trace 按未完成落盘。
 
 ## 工具接口
 
@@ -99,9 +106,9 @@ async def _do_my_tool(self, ...):
 
 `agent.py` 和循环逻辑完全不用改。需要新依赖时再同步更新 `requirements.txt`。
 
-## 人工介入(HITL) 与任务记忆
+## 人工介入(HITL) 与网页知识图记忆
 
-设计目标：让 agent 能"卡住时请人帮忙、记住怎么做的、下次自动做"。闭环分四块：
+设计目标：人工介入/操作录制的价值是**理解网页与用户行为**，而非回放旧动作。因此记忆不存"任务 trace"，而是沉淀为可检索的**网页拓扑图**：节点=网页、边=网页间关联。让 agent 逐步"认识这些网页"，下次遇到相似请求能带着相关知识开工。
 
 ### 1. `ask_human` 工具（`tools.py`）
 LLM 遇到歧义点（选项目/选模块/不确定内容）时调用 `ask_human(question)`。`_do_ask_human` 调 `HumanInTheLoop.run()` **阻塞等待人工完成**，返回给 LLM 一段"人工操作记录 + 提示 + 继续"文本。之后 Agent Loop 照常重新观察页面继续。
@@ -111,15 +118,25 @@ LLM 遇到歧义点（选项目/选模块/不确定内容）时调用 `ask_human
 - `RECORDER_JS`：`document` 捕获 `click / input / change / keydown(Enter)`，把目标元素转成语义 descriptor（`{tag, attrs, text}`，与快照 meta 同构），推入 `window.__agent_rec__.events`；连续输入合并成一条 `type`。
 - `PANEL_JS`：右上角浮层（问题 + 可选提示 + 完成按钮），`Ctrl+Shift+Enter` 也可置 `done=true`。
 
-`run()` 每 ~250ms 轮询：排空 events、用 `page.url` 变化补 `navigate` 步骤、检测完成标志；导航后 JS 丢失则自动重装。人工操作结束后清理面板，避免混入后续快照。
+`run()` 每 ~250ms 轮询：排空 events、用 `page.url` 变化补 `navigate` 步骤、检测完成标志；导航后 JS 丢失则自动重装。人工操作结束后清理面板，避免混入后续快照。人工操作是**理解用户行为的最强信号**：在知识抽取时优先级高于 agent 自动动作。
 
-### 3. 语义 trace 与记忆（`memory.py` / `agent.py`）
-`agent._loop` 里每个工具调用都经 `_to_semantic` 转成语义步骤（`goto/click/type/select/enter/scroll`，index 用 `descriptor_for` 换成描述）；`ask_human` 时追加标记 + 人工步骤 + 可选提示。任务完成（或达到步数）时 `MemoryStore.save` 落盘 `memories/<slug>-<ts>.json`，`complete` 标记是否完成。
+### 3. 网页知识图（`memory.py` / `agent.py`）
 
-匹配：`find_best_match` 对新任务分别算与记忆**完整任务**和**核心意图（首句 `desc`）**的 token 重叠召回率，取最大值，完整记忆加分。首句基准避免长任务里的指令性文字稀释相似度。
+**采集**（`agent._loop`）：每轮 observe 后记录当前页面（`current_url/current_title`），URL 变化时记一条 `navigate` 边（上一页→当前页，goto 和点链接跳转都自动成边）；agent 工具调用经 `_to_semantic` 转成语义步骤存当前页 `agent_steps`；`ask_human` 的人工步骤 + note 存当前页 `human_steps` / `human_note`。
 
-### 4. 回放（`replay.py`）
-命中记忆且确认后，`ReplayEngine.try_replay` 确定性执行：`goto/navigate` 跳转、`click/select/enter` 用 `match_target` 在当前快照里打分找 index 再复用 `ToolRunner` 执行。**遇到第一个 `type`（填内容）步骤即暂停**，把剩余交给 LLM 按新任务重填（用户已确认此策略：导航/选择有记忆价值，内容每次不同）。回放中断则把"执行到第 N 步 + 原因 + 剩余参考"注入上下文，转普通 LLM 循环。
+**抽取**（任务结束，`agent._extract_knowledge`）：一次 LLM 调用把本次访问的页面总结成节点知识——`purpose`（这个网页是做什么的）/ `when_use`（什么时候要用到这个网页）/ `how_to`（如何在此页完成任务，3-6 条关键步骤），连同导航边写入 `memories/knowledge.json`。LLM 失败则退化为只存原始证据，不影响任务。节点 key 是**归一化 URL**（去 fragment/跟踪参数），同页不同 URL 归并。
+
+**检索注入**（新请求，`agent.run`）：先做一次**意图分析**（LLM 提取 intent/keywords/entities/task_type/url_hints）→ `retrieve_topk` 按 URL 命中 + 词面重叠 + 访问次数给节点打分，取 topK（默认 3，`main.py` 的 `TOP_K`）→ 沿边展开一跳邻居 → 渲染成【历史网页知识】注入任务上下文。意图分析失败退纯词面检索；知识库为空则跳过（首次运行零额外成本）。
+
+注入示例（仅作提示，agent 仍以实时快照为准）：
+```
+【历史网页知识(记忆)】
+· 页面: https://mnks.jxedt.com/ckm1/yct/ (科目一易错题)
+  用途: 驾照科目一易错题模拟考试
+  何时用: 用户需要练习科目一易错题/参加模拟考试时
+  怎么做: 进入后直接开始答题; 点选选项即作答, 自动跳下一题; 答对5题即完成
+  关联: ↔ https://www.jxedt.com/ (驾考宝典)
+```
 
 三种结束人工介入：页面完成按钮 / 页面内 `Ctrl+Shift+Enter` / 终端输入 `continue`。
 
@@ -134,7 +151,7 @@ LLM 遇到歧义点（选项目/选模块/不确定内容）时调用 `ask_human
 
 - 无视觉：无法处理依赖截图的场景（验证码、canvas 渲染）。可选：换多模态模型后用 `page.screenshot` 喂图。
 - 单页模型：跨 iframe、多标签页未支持；iframe 内容不会进入快照。
-- **人工介入期间打开新标签页不跟随**（仍以当前页为准）；导航瞬间的点击事件可能因 JS 随页面销毁而丢失，但跳转本身会被 URL 变化捕获为 `navigate` 步骤，可回放。
+- **人工介入期间打开新标签页不跟随**（仍以当前页为准）；导航瞬间的点击事件可能因 JS 随页面销毁而丢失，但跳转本身会被 URL 变化捕获为 `navigate` 步骤，成为知识图的边。
 - 上下文无压缩：长任务（>30 步）观察历史会膨胀。可选：历史摘要压缩。
 - 登录态：`main.py` 的 `LOGIN_STATE` 常量用 Playwright `storage_state` 落盘 cookie，简单可靠但依赖站点本身不注销。
-- 记忆匹配是"核心意图 token 重叠"启发式，误匹配时会先询问确认再回放；记忆文件会累积，可手动清理 `memories/`。
+- 记忆检索是"LLM 意图分析 + 词面重叠"启发式，可能漏召回；知识只作为提示注入，不影响正确性。`memories/knowledge.json` 会随任务累积，可手动清理。

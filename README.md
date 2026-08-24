@@ -9,7 +9,7 @@
 - 纯文本页面快照驱动 LLM 决策（无需视觉模型，当前接 DeepSeek）
 - 9 个最小工具集：`goto / click / type_text / select_option / press_enter / scroll / read_text / ask_human / done`
 - **人工介入(HITL)**：agent 遇到需要人工判断的歧义点（选哪个项目/功能模块）时调用 `ask_human`，暂停 LLM 循环，人工直接在浏览器里操作，完成后 agent 自动继续
-- **任务记忆**：介入期间录制人工的操作，连同 agent 的动作一起存成语义步骤；下次相似/相同任务自动回放导航与选择部分，内容交给 LLM 按新任务重填
+- **网页知识图记忆**：介入期间录制的人工操作是"理解网页与用户行为"的原始素材；任务结束后用 LLM 把访问过的页面总结成节点知识（用途 / 何时用 / 怎么做）与网页间关联边，下次相似请求时做意图分析 → topK 检索 → 注入上下文
 - 原生 value setter 兼容 React/Vue 受控组件表单
 - 登录态 cookie 落盘复用（`storage_state`）
 - 零额外依赖，`agent.py` 一个循环搞定
@@ -68,31 +68,32 @@ python main.py
 | `HEADED` | `True` | 显示浏览器窗口（`False` 则 headless） |
 | `MAX_STEPS` | `20` | 最大操作步数 |
 | `LOGIN_STATE` | `None` | cookie/登录态文件，存在则复用、结束时保存 |
-| `ENABLE_MEMORY` | `True` | 启用任务记忆（落盘 + 相似任务自动回放） |
-| `MEMORY_DIR` | `"memories"` | 记忆文件目录 |
-| `REPLAY_CONFIRM` | `True` | 匹配到记忆时先在终端询问确认，再自动执行 |
+| `ENABLE_MEMORY` | `True` | 启用网页知识图记忆（检索注入 + 任务结束 LLM 抽取） |
+| `MEMORY_DIR` | `"memories"` | 知识图文件目录（存 `<dir>/knowledge.json`） |
+| `TOP_K` | `3` | 检索注入的网页知识条数 |
+| `EXTRACT_KNOWLEDGE` | `True` | 任务结束后用 LLM 抽取页面知识（失败退化为只存原始证据） |
 
 登录态示例：首次设 `LOGIN_STATE = "session.json"` 并跑登录任务保存 cookie，之后改 `TASK` 为抓取任务即可自动复用登录态。
 
-## 人工介入与任务记忆（MVP 工作流）
+## 人工介入与网页知识图记忆（MVP 工作流）
 
 适合"步骤固定但中途需要人工判断"的任务（如：在需求平台给某个项目/功能模块增加需求）。
 
 1. **首次运行**：agent 遇到歧义点（找不到/不确定选哪个项目或模块）时调用 `ask_human(question)`，暂停 LLM 循环，并在页面右上角注入浮层面板（问题 + 可选"给 Agent 的提示" + **完成按钮**）。
 2. **人工介入**：直接在（有头）浏览器里操作——点项目、选模块、填内容。期间 agent 通过注入页面的 JS 把人工的点击/输入/下拉/回车/跳转**录制成语义步骤**。
 3. **继续**：点"✅ 操作完成"（或 `Ctrl+Shift+Enter`、终端输入 `continue`）后，agent 基于最新页面状态继续完成剩余操作。
-4. **记忆**：任务完成（或达到步数）时，整条 trace（agent 动作 + 人工操作）存为 `MEMORY_DIR/` 下的 JSON。
-5. **自动执行**：下次输入相似任务时，先按核心意图匹配记忆，确认后**自动回放导航与选择步骤**；遇到第一个"填内容"输入框即暂停，把剩余步骤作为参考交给 LLM，让它**按新任务重填内容**并提交——人工不再需要重复选择。
+4. **沉淀网页知识**：任务结束时，agent 用一次 LLM 调用把本次访问的页面总结成节点知识（用途 / 何时用 / 怎么做，人工操作优先级最高），连同网页间导航边写入 `MEMORY_DIR/knowledge.json`——记忆是**网页拓扑图**而非任务步骤。
+5. **下次开工带知识**：新请求进来先做意图分析 → 在知识图里检索 topK 相关网页 → 渲染成【历史网页知识】注入上下文（如"点选选项即作答、答对 5 题即完成"），agent 基于实时快照照常执行。
 
 > 三种结束人工介入的方式：页面上的完成按钮 / 页面内 `Ctrl+Shift+Enter` / 终端输入 `continue` 回车。
 
 ## 本地冒烟与端到端测试
 
 ```bash
-# 纯本地验证（无需 LLM key）：回放 / 人工操作录制 / 记忆匹配 / 语义匹配
+# 纯本地验证（无需 LLM key）：HITL 录制 / 知识图检索注入 / 结束机制 / 选项启发式
 ./.venv/bin/python tests/smoke_test.py
 
-# 端到端（需要 .env 的 LLM_API_KEY，真实调 DeepSeek）：人工介入+记忆 → 相似任务自动回放
+# 端到端（需要 .env 的 LLM_API_KEY，真实调 DeepSeek）：人工介入 → 知识图抽取 → 相似任务带知识执行
 ./.venv/bin/python tests/e2e_llm.py
 ```
 

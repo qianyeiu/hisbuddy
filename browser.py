@@ -99,7 +99,7 @@ COLLECT_JS = r"""() => {
 }"""
 
 
-def render_observation(data, max_elements=60):
+def render_observation(data, max_elements=200):
     """把快照渲染成给 LLM 看的文本。
 
     data 可以是:
