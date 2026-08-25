@@ -9,7 +9,7 @@
 - 纯文本页面快照驱动 LLM 决策（无需视觉模型，当前接 DeepSeek）
 - 9 个最小工具集：`goto / click / type_text / select_option / press_enter / scroll / read_text / ask_human / done`
 - **人工介入(HITL)**：agent 遇到需要人工判断的歧义点（选哪个项目/功能模块）时调用 `ask_human`，暂停 LLM 循环，人工直接在浏览器里操作，完成后 agent 自动继续
-- **网页知识图记忆**：介入期间录制的人工操作是"理解网页与用户行为"的原始素材；任务结束后用 LLM 把访问过的页面总结成节点知识（用途 / 何时用 / 怎么做）与网页间关联边，下次相似请求时做意图分析 → topK 检索 → 注入上下文
+- **四类记忆系统**：任务结束后 LLM 抽取四类记忆（网页知识 / 用户偏好 / 任务模式 / 失败教训），存入 milvus-lite 向量库；下次相似请求时 embedding 语义检索 + 时间衰减 + URL 精确匹配 → 注入上下文，agent 带着经验开工
 - 原生 value setter 兼容 React/Vue 受控组件表单
 - 登录态 cookie 落盘复用（`storage_state`）
 - 零额外依赖，`agent.py` 一个循环搞定
@@ -17,7 +17,7 @@
 ## 环境要求
 
 - Python 3.14+（已在 .venv 验证）
-- 依赖见 `requirements.txt`：`playwright`、`openai`、`python-dotenv`
+- 依赖见 `requirements.txt`：`playwright`、`openai`、`python-dotenv`、`pymilvus`（milvus-lite 向量库）
 - 浏览器：优先用系统 Chrome（`channel="chrome"` 兜底，本机实测最稳）；如需 bundled Chromium 自行 `playwright install chromium`
 
 ## 安装
@@ -68,32 +68,33 @@ python main.py
 | `HEADED` | `True` | 显示浏览器窗口（`False` 则 headless） |
 | `MAX_STEPS` | `20` | 最大操作步数 |
 | `LOGIN_STATE` | `None` | cookie/登录态文件，存在则复用、结束时保存 |
-| `ENABLE_MEMORY` | `True` | 启用网页知识图记忆（检索注入 + 任务结束 LLM 抽取） |
-| `MEMORY_DIR` | `"memories"` | 知识图文件目录（存 `<dir>/knowledge.json`） |
-| `TOP_K` | `3` | 检索注入的网页知识条数 |
-| `EXTRACT_KNOWLEDGE` | `True` | 任务结束后用 LLM 抽取页面知识（失败退化为只存原始证据） |
+| `ENABLE_MEMORY` | `True` | 启用四类记忆系统（检索注入 + 任务结束 LLM 抽取） |
+| `MEMORY_DIR` | `"memories"` | 记忆存储目录（存 `<dir>/memory.db`） |
+| `TOP_K` | `5` | 检索注入的记忆条数（跨类型合计） |
+| `EXTRACT_MEMORY` | `True` | 任务结束后用 LLM 抽取四类记忆（失败不影响任务） |
+| `EMBED_MODEL` | `"./models/BAAI/bge-m3"` | 本地 embedding 模型路径（BGE-M3，离线可用） |
 
 登录态示例：首次设 `LOGIN_STATE = "session.json"` 并跑登录任务保存 cookie，之后改 `TASK` 为抓取任务即可自动复用登录态。
 
-## 人工介入与网页知识图记忆（MVP 工作流）
+## 人工介入与四类记忆系统（MVP 工作流）
 
 适合"步骤固定但中途需要人工判断"的任务（如：在需求平台给某个项目/功能模块增加需求）。
 
 1. **首次运行**：agent 遇到歧义点（找不到/不确定选哪个项目或模块）时调用 `ask_human(question)`，暂停 LLM 循环，并在页面右上角注入浮层面板（问题 + 可选"给 Agent 的提示" + **完成按钮**）。
 2. **人工介入**：直接在（有头）浏览器里操作——点项目、选模块、填内容。期间 agent 通过注入页面的 JS 把人工的点击/输入/下拉/回车/跳转**录制成语义步骤**。
 3. **继续**：点"✅ 操作完成"（或 `Ctrl+Shift+Enter`、终端输入 `continue`）后，agent 基于最新页面状态继续完成剩余操作。
-4. **沉淀网页知识**：任务结束时，agent 用一次 LLM 调用把本次访问的页面总结成节点知识（用途 / 何时用 / 怎么做，人工操作优先级最高），连同网页间导航边写入 `MEMORY_DIR/knowledge.json`——记忆是**网页拓扑图**而非任务步骤。
-5. **下次开工带知识**：新请求进来先做意图分析 → 在知识图里检索 topK 相关网页 → 渲染成【历史网页知识】注入上下文（如"点选选项即作答、答对 5 题即完成"），agent 基于实时快照照常执行。
+4. **沉淀四类记忆**：任务结束时，agent 用一次 LLM 调用从本次任务中提取四类记忆——网页知识（这个页面是什么/怎么用）、用户偏好（登录习惯/表单偏好）、任务模式（这类任务的标准流程）、失败教训（踩过的坑），写入 `MEMORY_DIR/memory.db`（milvus-lite 向量库）。写入前自动去重合并。
+5. **下次开工带知识**：新请求进来先做 embedding 语义检索 + URL 精确匹配 + 时间衰减 → 取 top-K 相关记忆 → 渲染成【历史记忆】注入上下文（如"点选选项即作答、答对 5 题即完成"、"登录后 session 有效期短"），agent 基于实时快照照常执行。
 
 > 三种结束人工介入的方式：页面上的完成按钮 / 页面内 `Ctrl+Shift+Enter` / 终端输入 `continue` 回车。
 
 ## 本地冒烟与端到端测试
 
 ```bash
-# 纯本地验证（无需 LLM key）：HITL 录制 / 知识图检索注入 / 结束机制 / 选项启发式
+# 纯本地验证（无需 LLM key）：HITL 录制 / 记忆检索注入 / 结束机制 / 选项启发式
 ./.venv/bin/python tests/smoke_test.py
 
-# 端到端（需要 .env 的 LLM_API_KEY，真实调 DeepSeek）：人工介入 → 知识图抽取 → 相似任务带知识执行
+# 端到端（需要 .env 的 LLM_API_KEY，真实调 DeepSeek）：人工介入 → 四类记忆抽取 → 相似任务带知识执行
 ./.venv/bin/python tests/e2e_llm.py
 ```
 

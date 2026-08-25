@@ -3,16 +3,18 @@
 LLM 只负责决策(选工具和参数), Playwright 通过 ToolRunner 执行。
 每次迭代把最新快照追加进上下文, 让模型基于真实页面状态行动。
 
-记忆 = 网页知识图(见 memory.py), 不再回放旧动作:
+记忆 = 四类记忆(见 memory.py), 不再回放旧动作:
 - 任务中采集访问的页面/agent 动作/人工介入步骤(note), 任务结束用一次 LLM 调用
-  总结成节点知识(用途/何时用/如何做) + 导航边, 写入 knowledge.json;
-- 新请求进来先做意图分析 → topK 检索相关网页 → 渲染成【历史网页知识】注入上下文。
+  抽取四类记忆(web_page/user_pref/task_pattern/failure_lesson), 写入 milvus-lite;
+- 新请求进来先做 embedding 语义检索 + URL 精确匹配 + 时间衰减 → topK → 渲染注入上下文。
 """
 
 import json
+import os
 import re
+import time
 
-from memory import KnowledgeGraph, normalize_url
+from memory import MemoryStore, extract_url_hints, normalize_url
 from prompts import SYSTEM_PROMPT
 
 
@@ -70,6 +72,58 @@ def _parse_json_text(text):
     return None
 
 
+def _shorten_url(url, max_len=60):
+    """URL 缩短: 去协议/www, 超长截断。"""
+    if not url:
+        return ""
+    s = re.sub(r"^https?://", "", url)
+    s = re.sub(r"^www\.", "", s)
+    return s if len(s) <= max_len else s[:max_len - 1] + "…"
+
+
+def _describe_action(name, args, tools):
+    """工具调用 → 人类可读的一行描述(index 解析成元素文本/属性, 带页面上下文)。"""
+    idx = args.get("index") if isinstance(args, dict) else None
+    desc = tools.descriptor_for(idx) if isinstance(idx, int) else None
+    text = (desc or {}).get("text", "")
+    attrs = (desc or {}).get("attrs", {})
+    tag = (desc or {}).get("tag", "")
+    label = text or attrs.get("placeholder") or attrs.get("aria-label") or attrs.get("name") or ""
+    page_url = tools.current_url() or ""
+    page_title = tools.current_title() or ""
+    page_tag = _shorten_url(page_url)
+    if page_title:
+        page_str = f"{page_title} ({page_url})" if page_url else page_title
+    else:
+        page_str = page_url
+
+    if name == "goto":
+        return f"🌐 打开 {args.get('url', '')}  |  {page_str}"
+    if name == "click":
+        detail = f"[{idx}] <{tag}> {label}" if desc else f"[{idx}] (元素已失效)"
+        return f"🖱  点击 {detail}  |  {page_str}"
+    if name == "type_text":
+        val = args.get("text", "")
+        detail = f"[{idx}] <{tag}> {label}" if desc else f"[{idx}]"
+        return f"⌨️  输入 {detail} = {val!r}  |  {page_str}"
+    if name == "select_option":
+        val = args.get("value", "")
+        detail = f"[{idx}] <{tag}> {label}" if desc else f"[{idx}]"
+        return f"📋 选择 {detail} → {val!r}  |  {page_str}"
+    if name == "press_enter":
+        detail = f"[{idx}] <{tag}> {label}" if desc else f"[{idx}]"
+        return f"⏎  回车 {detail}  |  {page_str}"
+    if name == "scroll":
+        return f"📜 滚动 {args.get('direction', '?')}  |  {page_str}"
+    if name == "read_text":
+        return f"📖 读取页面文本  |  {page_str}"
+    if name == "ask_human":
+        return f"🙋 请求人工: {args.get('question', '')}  |  {page_str}"
+    if name == "done":
+        return f"✅ 任务完成"
+    return f"{name}({args})  |  {page_str}"
+
+
 class BrowserAgent:
     # 空转检测里, 动作按"是否想改变页面"分两类:
     #   活跃动作: 会改变页面状态(点/填/选/回车/跳转), 空转时权重 2;
@@ -78,8 +132,8 @@ class BrowserAgent:
     VIEWING_TOOLS = {"scroll", "read_text"}
 
     def __init__(self, browser, llm, model, tools, schemas, max_steps=20,
-                 memory_dir=None, top_k=3, knowledge_extract=True,
-                 stall_hint=6, stall_stop=10):
+                 memory_dir=None, top_k=5, memory_extract=True,
+                 stall_hint=6, stall_stop=10, embed_model=None):
         self.browser = browser
         self.llm = llm          # AsyncOpenAI 客户端
         self.model = model      # 模型名, 如 deepseek-chat
@@ -87,26 +141,39 @@ class BrowserAgent:
         self.schemas = schemas  # 工具 JSON schema 列表
         self.max_steps = max_steps
         self.memory_dir = memory_dir
-        self.top_k = top_k                      # 检索注入的网页知识条数
-        self.knowledge_extract = knowledge_extract  # 任务结束是否 LLM 抽取知识
+        self.top_k = top_k                      # 检索注入的记忆条数
+        self.memory_extract = memory_extract    # 任务结束是否 LLM 抽取记忆
+        self.embed_model = embed_model          # embedding 模型路径(本地 BGE-M3)
         # 空转收尾阈值: 停滞分(活跃动作+2/查看+1)达到 stall_hint 注入提示, 达到 stall_stop 强制收尾。
         # 默认 6/10 ≈ 3 次"操作了但页面没变"提示, 再 2 次强制结束。
         self.stall_hint = stall_hint
         self.stall_stop = stall_stop
         # 本次任务的采集器(memory 开启时), 见 _record_*
-        self._graph = None
+        self._memory = None
         self._rec = None
+        self._log_dir = None
+        self._step_counter = 0
 
     # ---------- 入口 ----------
 
     async def run(self, task):
-        self._graph = KnowledgeGraph(self.memory_dir).load() if self.memory_dir else None
-        self._rec = {"pages": {}, "order": [], "edges": [],
-                     "current_key": None, "prev_key": None} if self.memory_dir else None
+        # 初始化记忆存储(milvus-lite + 本地 BGE-M3)
+        if self.memory_dir and self.embed_model:
+            self._memory = MemoryStore(self.memory_dir, self.embed_model)
+        else:
+            self._memory = None
+        # 原始证据采集器(简化: 去掉边跟踪)
+        self._rec = {"pages": {}, "order": [], "current_key": None} if self._memory else None
 
-        # 意图分析 → topK 检索 → 注入网页知识
+        # 创建消息日志目录: tmp/{task_name}/
+        safe_task = re.sub(r'[^\w\u4e00-\u9fff-]', '_', task)[:20]
+        self._log_dir = os.path.join("tmp", safe_task)
+        os.makedirs(self._log_dir, exist_ok=True)
+        self._step_counter = 0
+
+        # embedding 语义检索 + URL 精确匹配 + 时间衰减 → 注入记忆
         knowledge = None
-        if self._graph and self._graph.nodes:
+        if self._memory:
             knowledge = await self._retrieve(task)
 
         messages = [
@@ -118,56 +185,31 @@ class BrowserAgent:
 
         answer, complete = await self._loop(task, messages, max_steps=self.max_steps)
 
-        # 任务结束: 用一次 LLM 调用把本次访问的页面总结成节点知识, 写入知识图
-        if self._graph and self._rec and self.knowledge_extract:
+        # 任务结束: 用一次 LLM 调用抽取四类记忆, 写入 milvus-lite
+        if self._memory and self._rec and self.memory_extract:
             await self._extract_knowledge(task, complete)
         return answer
 
     # ---------- 记忆: 检索 + 注入 ----------
 
     async def _retrieve(self, task):
-        """意图分析 → 检索 topK → 渲染注入文本。返回注入文本, 无命中返回 None。"""
-        features = await self._intent_analysis(task)
-        top = self._graph.retrieve_topk(features, task, k=self.top_k)
-        if not top:
+        """embedding 语义检索 + URL 精确匹配 + 时间衰减 → topK → 渲染注入文本。"""
+        url_hints = extract_url_hints(task)
+        memories = await self._memory.search(task, k=self.top_k, url_hints=url_hints)
+        if not memories:
             return None
-        print(f"🧠 记忆检索命中 {len(top)} 个网页知识(注入上下文)", flush=True)
-        return self._graph.render_knowledge(top)
-
-    async def _intent_analysis(self, task):
-        """一次 LLM 调用提取意图特征(JSON), 供节点打分。失败返回空 dict(退纯词面检索)。"""
-        prompt = (
-            f"用户请求: {task}\n\n"
-            "提取意图特征, 只输出 JSON(不要任何多余文字), 格式:\n"
-            '{"intent":"一句话概括用户意图","keywords":["关键词3-8个"],'
-            '"entities":["具体实体/站点名,如 京东、12306"],'
-            '"task_type":"exam|form|login|data|navigate|other 之一",'
-            '"url_hints":["请求中出现的 URL 或域名线索, 没有则为空数组"]}'
-        )
-        try:
-            resp = await self.llm.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": "你是意图分析器, 只输出 JSON。"},
-                    {"role": "user", "content": prompt},
-                ],
-            )
-            features = _parse_json_text(resp.choices[0].message.content or "")
-            if isinstance(features, dict):
-                return features
-        except Exception:  # noqa: BLE001 LLM 失败退词面检索
-            pass
-        return {}
+        print(f"🧠 记忆检索命中 {len(memories)} 条(注入上下文)", flush=True)
+        return self._memory.render(memories)
 
     # ---------- 记忆: 采集 ----------
 
     def _record_page(self):
-        """记录当前页面访问: 建节点、URL 变化时记导航边。observe() 之后调用。"""
+        """记录当前页面访问: 建节点。observe() 之后调用。"""
         if self._rec is None:
             return
         url = self.tools.current_url()
-        # 浏览器内部页(about:blank 等)不建节点, 也不作为导航起点:
-        # 它们只是开局/跳转的中间态, 建节点会污染知识图。
+        # 浏览器内部页(about:blank 等)不建节点:
+        # 它们只是开局/跳转的中间态, 建节点会污染记忆。
         if not url or url.split(":", 1)[0] in ("about", "chrome", "edge"):
             return
         key = normalize_url(url)
@@ -183,10 +225,6 @@ class BrowserAgent:
         rec["visits"] += 1
         if self.tools.current_title():
             rec["title"] = self.tools.current_title()
-        prev = self._rec["prev_key"]
-        if prev and prev != key and (prev, key) not in self._rec["edges"]:
-            self._rec["edges"].append((prev, key))
-        self._rec["prev_key"] = key
         self._rec["current_key"] = key
 
     def _record_step(self, name, args):
@@ -217,9 +255,9 @@ class BrowserAgent:
     # ---------- 记忆: 知识抽取(任务结束, 一次 LLM) ----------
 
     async def _extract_knowledge(self, task, complete):
-        """把本次访问的页面总结成节点知识(用途/何时用/如何做), 写入知识图。
+        """把本次任务的经验抽取为四类记忆, 写入 milvus-lite。
 
-        一次 LLM 调用产出 JSON 数组; 失败则只存原始证据(无语义总结), 不中断任务。
+        一次 LLM 调用产出 JSON 数组(每项带 type 字段); 失败不中断任务。
         """
         pages, order = self._rec["pages"], self._rec["order"]
         if not order:
@@ -238,47 +276,65 @@ class BrowserAgent:
             "以下是一次浏览器任务中访问过的页面及其操作记录。\n"
             f"任务: {task}\n任务是否完成: {'完成' if complete else '未完成'}\n\n"
             + "\n\n".join(blocks)
-            + "\n\n请总结每个页面的知识, 只输出 JSON 数组(不要任何多余文字), 每项:\n"
-            '[{"url":"原始URL(不要改动)","purpose":"这个网页是做什么的(一句话)",'
-            '"when_use":"什么时候要用到这个页面(一句话)","how_to":["在该页面完成任务的3-6条关键步骤"]}]\n'
-            "规则: 用中文; 人工介入步骤优先级最高, 最能反映真实操作路径; 无法总结的页面省略。"
+            + "\n\n请从中提取有价值的记忆, 输出 JSON 数组, 每条包含 type 字段:\n"
+            "1. type=\"web_page\": 网页知识 → url, title, purpose, when_use, how_to(数组)\n"
+            "2. type=\"user_pref\": 用户偏好 → category(login/form/exam/language/general), content, related_domains(数组)\n"
+            "3. type=\"task_pattern\": 任务模式 → task_type(exam/form/login/data/navigate), description, typical_steps(数组), related_domains(数组)\n"
+            "4. type=\"failure_lesson\": 失败教训 → scenario, lesson, severity(high/medium/low), related_domains(数组)\n"
+            "规则: 用中文; 人工介入步骤优先级最高; 失败/未完成的任务必须提取 failure_lesson; "
+            "user_pref 只能从人工介入步骤(human_steps/human_note)中提取, 不能从 agent 操作行为推断; "
+            "related_domains 从 URL 中提取域名; 重复/无价值的信息省略; 只输出 JSON, 不要任何多余文字。"
         )
-        knowledge_map = {}
         try:
             resp = await self.llm.chat.completions.create(
                 model=self.model,
                 messages=[
-                    {"role": "system", "content": "你是网页知识总结器, 只输出 JSON。"},
+                    {"role": "system", "content": "你是记忆抽取器, 只输出 JSON。"},
                     {"role": "user", "content": prompt},
                 ],
             )
             data = _parse_json_text(resp.choices[0].message.content or "")
-            if isinstance(data, list):
-                for item in data:
-                    if isinstance(item, dict) and item.get("url"):
-                        knowledge_map[normalize_url(item["url"])] = item
-            else:
-                print("⚠️ 知识抽取: LLM 未返回有效 JSON, 仅存原始证据", flush=True)
-        except Exception as e:  # noqa: BLE001 抽取失败不崩, 只存证据
-            print(f"⚠️ 知识抽取失败(仅存原始证据): {e}", flush=True)
+            if not isinstance(data, list):
+                print("⚠️ 记忆抽取: LLM 未返回有效 JSON", flush=True)
+                return
 
-        for key in order:
-            p = pages[key]
-            kn = knowledge_map.get(key) or {}
-            self._graph.upsert_node(
-                p["url"], title=p.get("title"),
-                purpose=kn.get("purpose"), when_use=kn.get("when_use"),
-                how_to=kn.get("how_to"), task=task)
-            self._graph.add_evidence(
-                p["url"],
-                agent_steps=p.get("agent_steps"),
-                human_steps=p.get("human_steps"),
-                human_note=p.get("human_note"))
-        for f, t in self._rec.get("edges", []):
-            self._graph.add_edge(f, t)
-        self._graph.save()
-        print(f"💾 已更新网页知识图: {len(self._graph.nodes)} 节点 / "
-              f"{len(self._graph.edges)} 边 -> {self._graph.path}", flush=True)
+            # 逐条插入记忆(内部会自动去重/合并)
+            count = 0
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                memory_type = item.get("type")
+                if not memory_type:
+                    continue
+                # 为 web_page 补充 source_task
+                if memory_type == "web_page":
+                    item["source_task"] = task
+                elif memory_type == "failure_lesson":
+                    item["source_task"] = task
+                await self._memory.insert(memory_type, item)
+                count += 1
+
+            print(f"💾 已抽取 {count} 条记忆 -> {self._memory.db_path}", flush=True)
+        except Exception as e:  # noqa: BLE001 抽取失败不崩
+            print(f"⚠️ 记忆抽取失败: {e}", flush=True)
+
+    # ---------- 消息日志 ----------
+
+    def _save_messages(self, step, send_messages):
+        """将发给 LLM 的 messages 保存到 tmp/{task}/ 目录下。"""
+        if not self._log_dir:
+            return
+        try:
+            filename = f"step_{step:04d}.json"
+            filepath = os.path.join(self._log_dir, filename)
+            with open(filepath, "w", encoding="utf-8") as f:
+                json.dump({
+                    "step": step,
+                    "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "messages": send_messages,
+                }, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
 
     # ---------- 主循环 ----------
 
@@ -360,6 +416,8 @@ class BrowserAgent:
 
             # 裁剪历史消息, 防止请求体超过代理上传限制(~1MB)
             send_messages = self._trim_messages(messages)
+            self._save_messages(self._step_counter, send_messages)
+            self._step_counter += 1
 
             resp = await self.llm.chat.completions.create(
                 model=self.model,
@@ -382,7 +440,8 @@ class BrowserAgent:
                     args = json.loads(tc.function.arguments or "{}")
                 except json.JSONDecodeError:
                     args = {}
-                print(f"[STEP {step}] {name}({args})", flush=True)
+                desc = _describe_action(name, args, self.tools)
+                print(f"[STEP {step}] {desc}", flush=True)
 
                 if name == "done":
                     answer = args.get("answer") or "任务完成"
@@ -417,6 +476,8 @@ class BrowserAgent:
                 f"任务判定结束: {reason}。请总结你目前已完成的成果; "
                 "如果任务实际尚未完成, 请说明卡在哪里、还差什么。不要调用任何工具。"},
         ]
+        self._save_messages(self._step_counter, send_messages)
+        self._step_counter += 1
         try:
             resp = await self.llm.chat.completions.create(
                 model=self.model,

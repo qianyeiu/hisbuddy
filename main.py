@@ -11,12 +11,13 @@ from dotenv import load_dotenv
 
 # 关键: override=True 让 .env 作为唯一事实来源, 防止 shell 环境残留的失效 LLM_API_KEY 遮蔽导致 401
 load_dotenv(override=True)
-
+# 配置代理忽略（如未在系统环境变量设置）
+os.environ["NO_PROXY"] = ".huawei.com,.localhost"
 
 # ==================== 任务配置(调试时直接改这里) ====================
 
 # 任务描述: 自然语言告诉 agent 做什么
-TASK = "帮我进行驾照科目一易错题考试，答对5道题就算完成任务"
+TASK = "打开https://bicloud-beta.huawei.com/ds/portal/#/dataservice/taglist?servicealias=bids，获取第一个接口服务的内容"
 
 # 可选: 开始任务前先打开该网址
 START_URL = None  # 例如 "https://example.com"
@@ -37,15 +38,17 @@ STALL_STOP = 10
 # cookie/登录态文件路径(存在则复用, 结束时保存)
 LOGIN_STATE = None  # 例如 "session.json"
 
-# --- 网页知识图记忆(见 Agent.md / memory.py) ---
-# 是否启用记忆: 新请求时意图检索注入相关网页知识, 任务结束时 LLM 抽取总结写入知识图
+# --- 记忆系统(见 Agent.md / memory.py) ---
+# 是否启用记忆: 新请求时 embedding 语义检索注入相关记忆, 任务结束时 LLM 抽取四类记忆写入 milvus-lite
 ENABLE_MEMORY = True
-# 知识图文件目录(存 <dir>/knowledge.json)
+# 记忆存储目录(存 <dir>/memory.db)
 MEMORY_DIR = "memories"
-# 检索注入的网页知识条数(topK)
-TOP_K = 3
-# 任务结束后是否用 LLM 抽取页面知识(失败会退化为只存原始证据, 不影响任务)
-EXTRACT_KNOWLEDGE = True
+# 检索注入的记忆条数(topK, 跨类型合计)
+TOP_K = 5
+# 任务结束后是否用 LLM 抽取记忆(失败不影响任务)
+EXTRACT_MEMORY = True
+# embedding 模型路径(本地 BGE-M3)
+EMBED_MODEL = "./models/BAAI/bge-m3"
 
 
 def main():
@@ -83,9 +86,10 @@ def main():
                 max_steps=MAX_STEPS,
                 memory_dir=MEMORY_DIR if ENABLE_MEMORY else None,
                 top_k=TOP_K,
-                knowledge_extract=EXTRACT_KNOWLEDGE,
+                memory_extract=EXTRACT_MEMORY,
                 stall_hint=STALL_HINT,
                 stall_stop=STALL_STOP,
+                embed_model=EMBED_MODEL,
             )
             answer = await agent.run(TASK)
             print("\n===== 最终结果 =====")

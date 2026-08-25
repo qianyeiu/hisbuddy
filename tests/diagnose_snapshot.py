@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from browser import Browser, render_observation  # noqa: E402
 
-DEFAULT_URL = "https://mnks.jxedt.com/ckm1/yct/"
+DEFAULT_URL = "https://onebox.huawei.com/v/11bff100b02577ea6d82ac1b6f3ce8db?type=0"
 
 
 def _fmt_el(m):
@@ -42,7 +42,7 @@ async def main():
     try:
         print(f"打开: {url}", flush=True)
         await browser.page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        await browser.page.wait_for_timeout(2000)  # 等 JS 渲染/题目加载
+        await browser.page.wait_for_timeout(3000)  # 等 JS 渲染/题目加载
 
         page_map, all_data = await browser.snapshot_all()
         print(f"\n===== snapshot_all: {len(all_data)} 个页面 =====", flush=True)

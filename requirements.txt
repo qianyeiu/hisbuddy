@@ -6,3 +6,10 @@ openai>=2.16
 
 # .env 配置加载（main.py 以 override=True 保证 .env 为唯一事实来源）
 python-dotenv>=1.2
+
+# 向量数据库（memory.py 四类记忆的向量存储和语义检索）
+pymilvus>=2.4.0
+
+# 本地 embedding 模型（BGE-M3，用于记忆系统的语义向量化）
+FlagEmbedding>=1.4.0
+torch>=2.0.0

@@ -24,3 +24,8 @@ __pycache__/
 
 # 任务记忆落盘
 /memories/
+/models/
+
+# 可视化静态资源 & 临时数据
+/lib/
+/tmp/

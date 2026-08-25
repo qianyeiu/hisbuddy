@@ -190,7 +190,35 @@ class ToolRunner:
 
     async def _do_goto(self, url):
         await self.browser.page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        return f"已打开 {url}"
+        # 等待自动跳转: 监听 URL 变化,最多等 3 秒
+        # 适用于 meta refresh 和 JS 跳转
+        await self._wait_for_redirect(timeout=3000)
+        return f"已打开 {self.browser.page.url}"
+
+    async def _wait_for_redirect(self, timeout=3000):
+        """等待页面自动跳转完成。
+
+        监听 URL 变化,如果在 timeout 内发生跳转,等待新页面加载完成。
+        """
+        import time
+        start_url = self.browser.page.url
+        start_time = time.time()
+        check_interval = 0.3  # 每 300ms 检查一次
+
+        while (time.time() - start_time) * 1000 < timeout:
+            await self.browser.page.wait_for_timeout(int(check_interval * 1000))
+            current_url = self.browser.page.url
+            # URL 发生变化 = 发生了跳转
+            if current_url != start_url:
+                # 等待新页面加载完成
+                try:
+                    await self.browser.page.wait_for_load_state("domcontentloaded", timeout=10000)
+                    await self.browser.page.wait_for_load_state("load", timeout=5000)
+                except Exception:
+                    pass  # 超时也继续,可能已经加载得差不多了
+                # 继续检查是否还有后续跳转(链式跳转)
+                start_url = current_url
+                start_time = time.time()  # 重置计时器
 
     async def _do_click(self, index):
         page = self._page_map.get(index, self.browser.page)

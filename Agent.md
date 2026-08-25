@@ -31,10 +31,10 @@ LLM 从快照里挑 `[index]`，动作 JS 在页面里对 `els[index]` 操作，
 | `main.py` | 入口：顶部「任务配置」常量区改值即可运行（便于打断点调试），`load_dotenv(override=True)` 读配置、组装各组件（含 HITL、记忆开关）、打印结果、保存登录态 |
 | `browser.py` | 浏览器启动（`channel="chrome"` 兜底）、`COLLECT_JS` 提取可交互元素快照（排除人工介入面板）、`render_observation` 渲染 |
 | `tools.py` | 9 个工具的 JSON schema + `ToolRunner` 执行器（JSHandle 按 index 操作真实 DOM）；`ask_human` 调 HITL 录制人工操作；`current_meta/descriptor_for` 供语义录制用 |
-| `agent.py` | Agent Loop：刷新快照 → 调 LLM → 执行工具 → 追加结果；请求时意图分析→topK 检索注入网页知识，任务中采集页面/动作/人工介入，结束时 LLM 抽取总结写入知识图 |
+| `agent.py` | Agent Loop：刷新快照 → 调 LLM → 执行工具 → 追加结果；embedding 语义检索+URL精确匹配+时间衰减→topK 注入记忆，任务中采集页面/动作/人工介入，结束时 LLM 抽取四类记忆写入 milvus-lite |
 | `prompts.py` | system prompt：元素引用规则、登录/表单/抓取流程、`ask_human` 介入规则、done 收尾 |
 | `hitl.py` | 人工介入：注入页面录制 JS + 完成面板，轮询采集人工的点击/输入/下拉/回车/跳转为语义步骤（成为网页知识里"用户行为"的原始素材） |
-| `memory.py` | 网页知识图：节点=网页（归一化 URL 归并）、边=网页间关联；topK 意图检索 + 渲染注入文本 |
+| `memory.py` | 四类记忆系统（milvus-lite 向量库）：web_page（网页知识）/ user_pref（用户偏好）/ task_pattern（任务模式）/ failure_lesson（失败教训）；embedding 语义检索 + 时间衰减 + URL 精确匹配 + 域名加成 |
 
 ## 页面状态机制（关键）
 
@@ -106,9 +106,9 @@ async def _do_my_tool(self, ...):
 
 `agent.py` 和循环逻辑完全不用改。需要新依赖时再同步更新 `requirements.txt`。
 
-## 人工介入(HITL) 与网页知识图记忆
+## 人工介入(HITL) 与四类记忆系统
 
-设计目标：人工介入/操作录制的价值是**理解网页与用户行为**，而非回放旧动作。因此记忆不存"任务 trace"，而是沉淀为可检索的**网页拓扑图**：节点=网页、边=网页间关联。让 agent 逐步"认识这些网页"，下次遇到相似请求能带着相关知识开工。
+设计目标：人工介入/操作录制的价值是**理解网页与用户行为**，而非回放旧动作。因此记忆不存"任务 trace"，而是沉淀为可检索的**四类记忆**，存储在 milvus-lite 向量库中。让 agent 逐步积累经验，下次遇到相似请求能带着相关知识开工。
 
 ### 1. `ask_human` 工具（`tools.py`）
 LLM 遇到歧义点（选项目/选模块/不确定内容）时调用 `ask_human(question)`。`_do_ask_human` 调 `HumanInTheLoop.run()` **阻塞等待人工完成**，返回给 LLM 一段"人工操作记录 + 提示 + 继续"文本。之后 Agent Loop 照常重新观察页面继续。
@@ -120,22 +120,45 @@ LLM 遇到歧义点（选项目/选模块/不确定内容）时调用 `ask_human
 
 `run()` 每 ~250ms 轮询：排空 events、用 `page.url` 变化补 `navigate` 步骤、检测完成标志；导航后 JS 丢失则自动重装。人工操作结束后清理面板，避免混入后续快照。人工操作是**理解用户行为的最强信号**：在知识抽取时优先级高于 agent 自动动作。
 
-### 3. 网页知识图（`memory.py` / `agent.py`）
+### 3. 四类记忆系统（`memory.py` / `agent.py`）
 
-**采集**（`agent._loop`）：每轮 observe 后记录当前页面（`current_url/current_title`），URL 变化时记一条 `navigate` 边（上一页→当前页，goto 和点链接跳转都自动成边）；agent 工具调用经 `_to_semantic` 转成语义步骤存当前页 `agent_steps`；`ask_human` 的人工步骤 + note 存当前页 `human_steps` / `human_note`。
+**四类记忆**：
+- **web_page**（网页知识）：URL、用途、何时用、如何做
+- **user_pref**（用户偏好）：登录习惯、表单偏好、语言偏好等
+- **task_pattern**（任务模式）：某类任务的标准流程（如"在线考试：登录→答题→提交"）
+- **failure_lesson**（失败教训）：踩过的坑，避免重复犯错
 
-**抽取**（任务结束，`agent._extract_knowledge`）：一次 LLM 调用把本次访问的页面总结成节点知识——`purpose`（这个网页是做什么的）/ `when_use`（什么时候要用到这个网页）/ `how_to`（如何在此页完成任务，3-6 条关键步骤），连同导航边写入 `memories/knowledge.json`。LLM 失败则退化为只存原始证据，不影响任务。节点 key 是**归一化 URL**（去 fragment/跟踪参数），同页不同 URL 归并。
+**采集**（`agent._loop`）：每轮 observe 后记录当前页面（`current_url/current_title`）；agent 工具调用经 `_to_semantic` 转成语义步骤存当前页 `agent_steps`；`ask_human` 的人工步骤 + note 存当前页 `human_steps` / `human_note`。
 
-**检索注入**（新请求，`agent.run`）：先做一次**意图分析**（LLM 提取 intent/keywords/entities/task_type/url_hints）→ `retrieve_topk` 按 URL 命中 + 词面重叠 + 访问次数给节点打分，取 topK（默认 3，`main.py` 的 `TOP_K`）→ 沿边展开一跳邻居 → 渲染成【历史网页知识】注入任务上下文。意图分析失败退纯词面检索；知识库为空则跳过（首次运行零额外成本）。
+**抽取**（任务结束，`agent._extract_knowledge`）：一次 LLM 调用从本次任务中提取四类记忆——根据访问页面、操作记录、人工介入、任务成败，抽取 web_page / user_pref / task_pattern / failure_lesson。每条记忆生成 embedding 后写入 milvus-lite（`memories/memory.db`）。写入前自动去重：同类型 + 高相似度（cosine > 0.85）则合并（更新内容、提升置信度、刷新时间戳）。LLM 失败则跳过，不影响任务。
+
+**检索注入**（新请求，`agent.run`）：从任务文本提取 URL/域名线索 → embedding 语义检索四类记忆（每类 top-10）→ 应用时间衰减（`time_weight = 1 / (1 + decay_rate * age_days)`，不同记忆类型衰减率不同）→ URL 精确匹配加成 + 域名匹配加成 → 合并排序取 top-K（默认 5，`main.py` 的 `TOP_K`）→ 渲染成【历史记忆】注入任务上下文。知识库为空则跳过（首次运行零额外成本）。
+
+**时间衰减参数**：
+- web_page: decay=0.01，半衰期 ~100 天（网页会改版）
+- user_pref: decay=0.003，半衰期 ~333 天（用户偏好稳定）
+- task_pattern: decay=0.02，半衰期 ~50 天（网站流程常变）
+- failure_lesson: decay=0.002，半衰期 ~500 天（教训是长期资产）
 
 注入示例（仅作提示，agent 仍以实时快照为准）：
 ```
-【历史网页知识(记忆)】
-· 页面: https://mnks.jxedt.com/ckm1/yct/ (科目一易错题)
+【历史记忆】
+
+📄 相关网页:
+· https://mnks.jxedt.com/ckm1/yct/ (科目一易错题)
   用途: 驾照科目一易错题模拟考试
   何时用: 用户需要练习科目一易错题/参加模拟考试时
   怎么做: 进入后直接开始答题; 点选选项即作答, 自动跳下一题; 答对5题即完成
-  关联: ↔ https://www.jxedt.com/ (驾考宝典)
+
+👤 用户偏好:
+· [login] 使用 W3 账号登录华为内部系统 (关联: huawei.com)
+
+📋 任务模式:
+· [exam] 在线考试流程
+  流程: 登录 → 进入考试页 → 逐题作答 → 提交
+
+⚠️ 注意(失败教训):
+· [high] 考试系统: 登录W3后session有效期短，需尽快完成操作
 ```
 
 三种结束人工介入：页面完成按钮 / 页面内 `Ctrl+Shift+Enter` / 终端输入 `continue`。
@@ -145,6 +168,7 @@ LLM 遇到歧义点（选项目/选模块/不确定内容）时调用 `ask_human
 - **浏览器**：headless 默认走 `chromium_headless_shell` 常缺失 → `browser.py` 启动顺序 headless 先试 `channel="chrome"`（系统 Chrome），headed 先试 bundled，失败再换。见 `browser.py::Browser.start`。
 - **evaluate 竞态**：新建页面/导航刚结束时 `evaluate_handle` 偶发 `Execution context was destroyed`，`snapshot_handle` 已加重试兜底。
 - **LLM 配置**：`.env` 提供 `LLM_API_KEY/LLM_BASE_URL/LLM_MODEL`（DeepSeek，兼容任何 OpenAI 接口）。`main.py` 用 `load_dotenv(override=True)`，避免 shell 环境残留的失效 key 遮蔽 `.env` 导致 401。
+- **Embedding 配置**：使用本地 BGE-M3 模型（路径在 `main.py` 中配置为 `./models/BAAI/bge-m3`），无需 API 调用，离线可用。
 - **弹窗**：页面 `alert/confirm` 自动 dismiss，避免挂起。
 
 ## 已知局限 / 后续方向
@@ -154,4 +178,4 @@ LLM 遇到歧义点（选项目/选模块/不确定内容）时调用 `ask_human
 - **人工介入期间打开新标签页不跟随**（仍以当前页为准）；导航瞬间的点击事件可能因 JS 随页面销毁而丢失，但跳转本身会被 URL 变化捕获为 `navigate` 步骤，成为知识图的边。
 - 上下文无压缩：长任务（>30 步）观察历史会膨胀。可选：历史摘要压缩。
 - 登录态：`main.py` 的 `LOGIN_STATE` 常量用 Playwright `storage_state` 落盘 cookie，简单可靠但依赖站点本身不注销。
-- 记忆检索是"LLM 意图分析 + 词面重叠"启发式，可能漏召回；知识只作为提示注入，不影响正确性。`memories/knowledge.json` 会随任务累积，可手动清理。
+- 记忆检索基于 embedding 语义相似度 + 时间衰减，可能漏召回或注入过时信息；知识只作为提示注入，不影响正确性。`memories/memory.db`（milvus-lite）会随任务累积，可手动删除重建。
