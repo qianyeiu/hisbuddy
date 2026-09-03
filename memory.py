@@ -16,6 +16,11 @@ import re
 import time
 from urllib.parse import urlsplit, urlunsplit
 
+# 静默 gRPC(milvus-lite)的 INFO 刷屏: 启动时会 fork 子进程, gRPC C-core 打出
+# "FD from fork parent still in poll list"(ev_poll_posix) / "skipping fork() handlers"(fork_posix)。
+# GRPC_VERBOSITY 只在 gRPC C-core 初始化时读一次, 必须在 import pymilvus 之前设置。
+os.environ.setdefault("GRPC_VERBOSITY", "NONE")
+
 from pymilvus import MilvusClient, DataType
 from FlagEmbedding import BGEM3FlagModel
 

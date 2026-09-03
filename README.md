@@ -2,13 +2,17 @@
 
 用自然语言任务驱动真实浏览器完成**网页数据抓取、表单填写、登录**等操作。
 
-架构核心一句话：**LLM 决定做什么，Playwright 负责怎么做**。设计细节见 [Agent.md](Agent.md)。
+架构核心一句话：**LLM 决定做什么，浏览器后端负责怎么做**。设计细节见 [Agent.md](Agent.md)。
+
+浏览器后端可配置，默认 **ego_lite**（`ego-browser`，任务空间天然继承用户登录态）；也支持 Playwright 驱动系统 Chrome（`BROWSER=chrome`）。
 
 ## 特性
 
 - 纯文本页面快照驱动 LLM 决策（无需视觉模型，当前接 DeepSeek）
-- 9 个最小工具集：`goto / click / type_text / select_option / press_enter / scroll / read_text / ask_human / done`
+- 10 个工具：`run_script`（语义定位 + 批执行，主路径）+ `goto / click / type_text / select_option / press_enter / scroll / read_text / ask_human / done`
+- **run_script 语义批动作**：LLM 一回合合成一小段连贯操作脚本，元素按可见文本 / placeholder / aria-label 定位（不依赖 [index]，页面跳转/重渲染后依然有效）；找不到目标会自动下滚页面继续找，任一步失败即中断回报由模型补救——大幅减少回合数与 index 编号脆弱性（详情见 Agent.md）
 - **人工介入(HITL)**：agent 遇到需要人工判断的歧义点（选哪个项目/功能模块）时调用 `ask_human`，暂停 LLM 循环，人工直接在浏览器里操作，完成后 agent 自动继续
+- **登录墙自动接管**：检测到登录页/登录弹窗（URL 命中 login/passport 等，或页面同时出现密码框+登录按钮）时**自动**请求人工登录，Agent 不需要自己猜测账号密码（`tools.detect_login_wall`）
 - **四类记忆系统**：任务结束后 LLM 抽取四类记忆（网页知识 / 用户偏好 / 任务模式 / 失败教训），存入 milvus-lite 向量库；下次相似请求时 embedding 语义检索 + 时间衰减 + URL 精确匹配 → 注入上下文，agent 带着经验开工
 - 原生 value setter 兼容 React/Vue 受控组件表单
 - 登录态 cookie 落盘复用（`storage_state`）
@@ -18,7 +22,9 @@
 
 - Python 3.14+（已在 .venv 验证）
 - 依赖见 `requirements.txt`：`playwright`、`openai`、`python-dotenv`、`pymilvus`（milvus-lite 向量库）
-- 浏览器：优先用系统 Chrome（`channel="chrome"` 兜底，本机实测最稳）；如需 bundled Chromium 自行 `playwright install chromium`
+- 浏览器：
+  - 默认 **ego_lite**（ego-browser）：需先安装 [ego lite](https://lite.ego.app/) 并完成 onboarding（`ego-browser` 命令进入 PATH，通常 `~/.local/bin`）
+  - 或 **chrome**（Playwright）：优先用系统 Chrome（`channel="chrome"` 兜底，本机实测最稳）；如需 bundled Chromium 自行 `playwright install chromium`
 
 ## 安装
 
@@ -30,16 +36,19 @@ pip install -r requirements.txt
 
 ## 配置（.env）
 
-项目根目录 `.env` 提供 LLM 配置（当前为 DeepSeek，任何 OpenAI 兼容接口都可用）：
+项目根目录 `.env` 提供 LLM 与浏览器后端配置（当前为 DeepSeek，任何 OpenAI 兼容接口都可用）：
 
 ```
 LLM_API_KEY=sk-xxxx
 LLM_BASE_URL=https://api.deepseek.com/v1
 LLM_MODEL=deepseek-chat
+
+BROWSER=ego_lite          # 浏览器后端: ego_lite(默认) | chrome
+EGO_TASK_SPACE=hisbuddy   # ego_lite 任务空间名(同名复用, 继承登录态)
 ```
 
 > `main.py` 用 `load_dotenv(override=True)` 加载，`.env` 是唯一事实来源；shell 里残留的失效 key 不会影响运行。
-> 代码只读取上面三个键（旧配置里的 `LLM_PROVIDER` / `DEEPSEEK_API_KEY` 未被使用）；换用其它 OpenAI 兼容服务时改 `LLM_BASE_URL` + `LLM_MODEL` 即可。
+> 换用其它 OpenAI 兼容服务时改 `LLM_BASE_URL` + `LLM_MODEL` 即可。
 
 ## 用法
 
@@ -48,10 +57,12 @@ LLM_MODEL=deepseek-chat
 ```python
 # main.py 顶部「任务配置」区，直接改值保存后运行
 TASK = "打开 https://example.com 并总结页面内容"
-START_URL = None        # 开始任务前先打开该网址
-HEADED = True           # 显示浏览器窗口（False 则 headless 后台运行）
-MAX_STEPS = 20          # 最大操作步数
-LOGIN_STATE = None      # cookie/登录态文件，存在则复用、结束时保存
+START_URL = None            # 开始任务前先打开该网址
+HEADED = True               # 显示浏览器窗口（False 则 headless 后台运行，仅 chrome 生效）
+MAX_STEPS = 20              # 最大操作步数
+LOGIN_STATE = None          # cookie/登录态文件，存在则复用、结束时保存（仅 chrome）
+BROWSER_BACKEND = "ego_lite"  # 浏览器后端：ego_lite(默认) | chrome
+EGO_TASK_SPACE = "hisbuddy"   # ego_lite 任务空间名
 ```
 
 ```bash
@@ -67,14 +78,17 @@ python main.py
 | `START_URL` | `None` | 开始任务前先打开该网址 |
 | `HEADED` | `True` | 显示浏览器窗口（`False` 则 headless） |
 | `MAX_STEPS` | `20` | 最大操作步数 |
-| `LOGIN_STATE` | `None` | cookie/登录态文件，存在则复用、结束时保存 |
+| `LOGIN_STATE` | `None` | cookie/登录态文件，存在则复用、结束时保存（**仅 chrome 后端生效**） |
+| `BROWSER_BACKEND` | `"ego_lite"` | 浏览器后端：`"ego_lite"`（默认）\| `"chrome"`（可用环境变量 `BROWSER` 覆盖） |
+| `EGO_TASK_SPACE` | `"hisbuddy"` | ego_lite 任务空间名：同名复用已有空间（登录态随空间保留），可用环境变量 `EGO_TASK_SPACE` 覆盖 |
 | `ENABLE_MEMORY` | `True` | 启用四类记忆系统（检索注入 + 任务结束 LLM 抽取） |
 | `MEMORY_DIR` | `"memories"` | 记忆存储目录（存 `<dir>/memory.db`） |
 | `TOP_K` | `5` | 检索注入的记忆条数（跨类型合计） |
 | `EXTRACT_MEMORY` | `True` | 任务结束后用 LLM 抽取四类记忆（失败不影响任务） |
 | `EMBED_MODEL` | `"./models/BAAI/bge-m3"` | 本地 embedding 模型路径（BGE-M3，离线可用） |
 
-登录态示例：首次设 `LOGIN_STATE = "session.json"` 并跑登录任务保存 cookie，之后改 `TASK` 为抓取任务即可自动复用登录态。
+登录态示例（chrome）：首次设 `LOGIN_STATE = "session.json"` 并跑登录任务保存 cookie，之后改 `TASK` 为抓取任务即可自动复用登录态。
+（ego_lite 无需此步——任务空间天然继承 ego-browser 的用户登录态。）
 
 ## 人工介入与四类记忆系统（MVP 工作流）
 
@@ -103,7 +117,7 @@ python main.py
 每一步的 LLM 决策会打印，方便跟踪失败点：
 
 ```
-浏览器已启动: chromium channel=chrome
+浏览器已启动: ego_lite task_space=hisbuddy   # BROWSER=chrome 时为: chromium channel=chrome
 [STEP 0] goto({'url': 'https://example.com'})
 [STEP 1] done({'answer': '...'})
 

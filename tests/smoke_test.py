@@ -223,6 +223,95 @@ async def test_hitl_memory_feed(browser):
     print("✔ HITL 记忆: 人工步骤 + note 落入网页节点证据")
 
 
+# ---------- 4.5 登录墙检测 + 自动接管 ----------
+
+def test_login_wall_detector():
+    """登录墙启发式: URL 命中 / 密码框+登录按钮 / 密码框+登录标题; 改密页等不误报。"""
+    from tools import detect_login_wall
+
+    # URL 命中(淘宝/JD 登录页)
+    assert detect_login_wall({"url": "https://login.taobao.com/member/login.jhtml",
+                              "title": "淘宝登录", "meta": []})
+    assert detect_login_wall({"url": "https://passport.jd.com/new/login.aspx",
+                              "title": "", "meta": []})
+    # 密码框 + 登录按钮(登录弹窗出现在业务页; 按钮"登 录"去空白后命中)
+    assert detect_login_wall({"url": "https://example.com/", "title": "首页",
+                              "meta": [{"tag": "input", "attrs": {"type": "password"}},
+                                       {"tag": "button", "text": "登 录", "attrs": {}}]})
+    # 密码框 + 登录标题
+    assert detect_login_wall({"url": "https://example.com/", "title": "欢迎登录",
+                              "meta": [{"tag": "input", "attrs": {"type": "password"}}]})
+    # 误报拒绝: 普通页 / 改密页(密码框但无登录按钮、标题不含登录词)
+    assert not detect_login_wall({"url": "https://example.com/home", "title": "个人中心",
+                                  "meta": [{"tag": "input", "attrs": {"type": "password"}},
+                                           {"tag": "button", "text": "保存修改", "attrs": {}}]})
+    assert not detect_login_wall({"url": "https://example.com/search", "title": "搜索",
+                                  "meta": [{"tag": "input", "attrs": {"type": "text"}}]})
+    # 顶层可见 iframe 嵌登录域(淘宝首页 mini 登录弹窗就是 iframe 嵌 login.taobao.com;
+    # 快照读不到跨域 iframe 内部, 但 src 本身是强信号)
+    assert detect_login_wall({"url": "https://www.taobao.com/", "title": "淘宝",
+                              "meta": [], "iframes": [
+                                  {"src": "https://login.taobao.com/member/login.jhtml?style=mini", "visible": True}]})
+    # 隐藏 iframe(Cookie 存储/追踪)不算登录墙
+    assert not detect_login_wall({"url": "https://www.taobao.com/", "title": "淘宝",
+                                  "meta": [], "iframes": [
+                                      {"src": "https://login.taobao.com/member/login.jhtml?style=mini", "visible": False}]})
+    # 可见但非登录域的 iframe(搜索建议/推荐)不算
+    assert not detect_login_wall({"url": "https://www.taobao.com/", "title": "淘宝",
+                                  "meta": [], "iframes": [
+                                      {"src": "https://www.taobao.com/wow/z/tbhome/kissy-search", "visible": True}]})
+    assert not detect_login_wall(None)
+    assert not detect_login_wall({})
+    print("✔ 登录墙检测: URL/密码框/登录 iframe 启发式正确, 改密页/隐藏 iframe 不误报")
+
+
+async def test_login_wall_auto_hitl(browser):
+    """登录墙自动接管: 检测到登录页后不等 LLM 直接请求人工, 完成后继续。"""
+    html = """<!doctype html>
+<html lang="zh">
+<head><meta charset="utf-8"><title>登录</title></head>
+<body>
+  <h1>请登录</h1>
+  <input id="user" placeholder="用户名">
+  <input id="pass" type="password" placeholder="密码">
+  <button id="submit">登 录</button>
+</body>
+</html>"""
+    d = tempfile.mkdtemp(prefix="webagent_login_")
+    p = os.path.join(d, "login.html")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(html)
+    page = await browser.context.new_page()
+    browser.page = page
+    await page.goto(f"file://{p}", wait_until="domcontentloaded")
+    tools = ToolRunner(browser, hitl=HumanInTheLoop(browser, terminal_fallback=False))
+
+    async def human():
+        for _ in range(50):
+            try:
+                if await page.locator("#__agent_done_btn__").count() > 0:
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(0.1)
+        await page.fill("#__agent_note__", "已用扫码登录")
+        await page.click("#__agent_done_btn__")
+
+    # 模型脚本里只有 done、没有 ask_human: 若登录墙没被自动转人工, 该测试走不到 HITL,
+    # last_human_note 会为空, 下面断言即失败。
+    fake = FakeLLM(script=[("done", '{"answer":"登录后继续"}')])
+    agent = BrowserAgent(browser, fake, "fake", tools, TOOL_SCHEMAS,
+                         max_steps=10, memory_dir=None)
+    t = asyncio.ensure_future(human())
+    ans = await agent.run("登录后抓数据")
+    await t
+    assert ans == "登录后继续", ans
+    assert tools.last_human_note == "已用扫码登录", f"人工接管未被触发: note={tools.last_human_note!r}"
+    assert fake.calls == 1, f"应只有一次 LLM 调用(done), 登录墙应被自动转人工: {fake.calls}"
+    await page.close()
+    print("✔ 登录墙自动接管: 检测到登录页自动请求人工, 完成后继续")
+
+
 # ---------- 4. li / div 选项(考试/问卷 A/B) ----------
 
 async def test_generic_options(browser):
@@ -390,6 +479,8 @@ async def main():
         test_knowledge_graph()
         await test_no_blank_page_recorded(browser)
         await test_hitl_memory_feed(browser)
+        test_login_wall_detector()
+        await test_login_wall_auto_hitl(browser)
         await test_generic_options(browser)
         await test_loop_stall_guard(browser)
     finally:

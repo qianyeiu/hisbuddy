@@ -81,6 +81,20 @@ def _shorten_url(url, max_len=60):
     return s if len(s) <= max_len else s[:max_len - 1] + "…"
 
 
+def _target_short(target, max_len=30):
+    """run_script 的语义 target(str 或 dict) → 一行简短可读文本(供控制台/描述)。"""
+    if isinstance(target, str):
+        s = target.strip()
+        return s if len(s) <= max_len else s[:max_len - 1] + "…"
+    if isinstance(target, dict):
+        for k in ("text", "label", "placeholder", "aria-label", "name", "value"):
+            v = str(target.get(k) or "").strip()
+            if v:
+                return (f"{k}=" + v) if len(v) <= max_len else f"{k}=" + v[:max_len - 1] + "…"
+        return repr(target)
+    return str(target)
+
+
 def _describe_action(name, args, tools):
     """工具调用 → 人类可读的一行描述(index 解析成元素文本/属性, 带页面上下文)。"""
     idx = args.get("index") if isinstance(args, dict) else None
@@ -121,6 +135,31 @@ def _describe_action(name, args, tools):
         return f"🙋 请求人工: {args.get('question', '')}  |  {page_str}"
     if name == "done":
         return f"✅ 任务完成"
+    if name == "run_script":
+        steps = (args.get("steps") or []) if isinstance(args, dict) else []
+        brief = []
+        for s in steps:
+            if not isinstance(s, dict):
+                continue
+            op = s.get("op")
+            t = s.get("target") or ""
+            if op == "goto":
+                brief.append(f"打开 {s.get('url','')}")
+            elif op == "type":
+                brief.append(f"输入 {_target_short(t)}={s.get('text','')}")
+            elif op == "click":
+                brief.append(f"点击 {_target_short(t)}")
+            elif op == "select":
+                brief.append(f"选择 {_target_short(t)}→{s.get('value','')}")
+            elif op == "press":
+                brief.append(f"按键 {s.get('key','Enter')}")
+            elif op == "scroll":
+                brief.append(f"滚动 {s.get('direction','down')}")
+            elif op == "sleep":
+                brief.append(f"等待 {s.get('ms','')}ms")
+            else:
+                brief.append(str(op or s))
+        return f"🎬 脚本({len(brief)}步): {' → '.join(brief)}  |  {page_str}"
     return f"{name}({args})  |  {page_str}"
 
 
@@ -128,7 +167,7 @@ class BrowserAgent:
     # 空转检测里, 动作按"是否想改变页面"分两类:
     #   活跃动作: 会改变页面状态(点/填/选/回车/跳转), 空转时权重 2;
     #   查看动作: 只读(scroll/read_text), 空转时权重 1(长页阅读不算空转)。
-    ACTIVE_TOOLS = {"click", "type_text", "select_option", "press_enter", "goto"}
+    ACTIVE_TOOLS = {"click", "type_text", "select_option", "press_enter", "goto", "run_script"}
     VIEWING_TOOLS = {"scroll", "read_text"}
 
     def __init__(self, browser, llm, model, tools, schemas, max_steps=20,
@@ -153,6 +192,9 @@ class BrowserAgent:
         self._rec = None
         self._log_dir = None
         self._step_counter = 0
+        # 已自动转人工的登录墙 URL(去 query)集合: 同一墙只自动接管一次,
+        # 避免人工退出后页面仍未登录时下一轮又弹一次, 造成死循环。
+        self._auto_asked_walls = set()
 
     # ---------- 入口 ----------
 
@@ -251,6 +293,56 @@ class BrowserAgent:
             rec["human_steps"].append(hs)
         if self.tools.last_human_note:
             rec["human_note"] = self.tools.last_human_note
+
+    # ---------- 记忆: run_script 批内每步采集 ----------
+
+    def _ensure_page_rec(self, key, url):
+        pages = self._rec["pages"]
+        rec = pages.get(key)
+        if rec is None:
+            rec = {"url": url, "title": "", "agent_steps": [], "human_steps": [],
+                   "human_note": "", "visits": 0}
+            pages[key] = rec
+            self._rec["order"].append(key)
+        return rec
+
+    @staticmethod
+    def _script_op_to_semantic(o):
+        """run_script 实际执行的一步 → 语义步骤(供记忆抽取; 与 _to_semantic 同构)。"""
+        if not isinstance(o, dict):
+            return None
+        op = o.get("op")
+        label = o.get("label") or ""
+        target = {"text": label} if label else {}
+        if op == "goto":
+            return {"action": "goto", "url": o.get("url") or ""}
+        if op == "click":
+            return {"action": "click", "target": target}
+        if op == "type":
+            return {"action": "type", "target": target, "value": o.get("text", "")}
+        if op == "select":
+            return {"action": "select", "target": target, "value": o.get("value", "")}
+        if op == "press":
+            return {"action": "enter", "target": target, "value": o.get("key", "")}
+        if op == "scroll":
+            return {"action": "scroll", "direction": o.get("direction")}
+        return None
+
+    def _record_script_ops(self):
+        """run_script 执行后: 把批内每步按实际 URL 归位进页面节点(跨页跳转也能记对页)。"""
+        if self._rec is None:
+            return
+        current_key = self._rec.get("current_key")
+        for o in self.tools.last_script_ops or []:
+            url = (o.get("url") or "").strip()
+            key = normalize_url(url) if url else current_key
+            if not key:
+                continue
+            step = self._script_op_to_semantic(o)
+            if step is None:
+                continue
+            rec = self._ensure_page_rec(key, url)
+            rec["agent_steps"].append(step)
 
     # ---------- 记忆: 知识抽取(任务结束, 一次 LLM) ----------
 
@@ -390,6 +482,31 @@ class BrowserAgent:
                 obs_index = len(messages)
                 messages.append(obs_msg)
 
+            # ---- 登录墙自动接管: 命中登录页/登录弹窗, 不等 LLM 直接请求人工登录 ----
+            wall = self.tools.obstacle_hint()
+            if wall:
+                wall_key = (self.tools.current_url() or "").split("?")[0] or "wall"
+                if wall_key not in self._auto_asked_walls:
+                    self._auto_asked_walls.add(wall_key)
+                    question = (f"检测到需要登录({wall})。请直接在浏览器里完成登录"
+                                "(扫码/账号密码均可), 完成后点击页面顶部的[退出接管]按钮。")
+                    print(f"⚠️ 自动接管: {question}", flush=True)
+                    await self.tools.run("ask_human", {"question": question})
+                    self._record_human(question)
+                    # 人工登录后重新观察, 以最新状态进入本轮 LLM; 同时重置停滞判定
+                    obs = await self.tools.observe()
+                    if self._rec:
+                        self._record_page()
+                    obs_msg = {"role": "user", "content": "【当前页面状态】\n" + obs}
+                    if obs_index is not None and obs_index < len(messages):
+                        messages[obs_index] = obs_msg
+                    messages.append({"role": "system", "content":
+                        "系统检测到登录墙并已自动请求人工登录。人工操作已完成, "
+                        "请基于最新页面状态继续执行任务。"})
+                    stalled = 0
+                    hint_given = False
+                    prev_sig = None
+
             # ---- 空转检测: 上轮动作后页面签名是否变化 ----
             sig = self.tools.observation_signature()
             if prev_sig is not None and prev_tool is not None and sig == prev_sig:
@@ -455,6 +572,9 @@ class BrowserAgent:
                     stalled = 0
                     hint_given = False
                     prev_sig = None
+                elif name == "run_script":
+                    # 批内每步都已执行, 逐条录入采集器(页面节点按每步实际 URL 归位)
+                    self._record_script_ops()
                 else:
                     self._record_step(name, args)
 

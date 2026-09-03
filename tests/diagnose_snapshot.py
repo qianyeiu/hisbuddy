@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from browser import Browser, render_observation  # noqa: E402
 
-DEFAULT_URL = "https://onebox.huawei.com/v/11bff100b02577ea6d82ac1b6f3ce8db?type=0"
+DEFAULT_URL = "https://books.toscrape.com/catalogue/mesaerion-the-best-science-fiction-stories-1800-1849_983/index.html"
 
 
 def _fmt_el(m):

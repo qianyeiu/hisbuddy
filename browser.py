@@ -74,6 +74,45 @@ COLLECT_JS = r"""() => {
     }
   }
   while (pending.length) els.push(pending.pop());
+  // 生成唯一 CSS locator(ego_lite 后端动作定位用; chrome 仍走 els 句柄, 此字段不影响)。
+  // 策略: 唯一 id → 稳定属性 → tag:nth-of-type 祖先链(取最短唯一后缀; 全链保证唯一)。
+  const buildLoc = (el) => {
+    if (el.id) {
+      const s = '#' + CSS.escape(el.id);
+      if (document.querySelectorAll(s).length === 1) return s;
+    }
+    for (const k of ['data-testid', 'data-test-id', 'data-test', 'name', 'placeholder', 'aria-label']) {
+      const v = el.getAttribute(k);
+      if (v && String(v).trim()) {
+        const val = String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        const s = el.tagName.toLowerCase() + '[' + k + '="' + val + '"]';
+        try {
+          if (document.querySelectorAll(s).length === 1) return s;
+        } catch (e) { /* 非法选择器(如属性值含引号)忽略 */ }
+      }
+    }
+    const segs = [];
+    let node = el;
+    while (node && node.nodeType === 1 && node !== document.documentElement && node !== document.body) {
+      const tag = node.tagName.toLowerCase();
+      const parent = node.parentElement;
+      let seg = tag;
+      if (parent) {
+        const same = Array.from(parent.children).filter(c => c.tagName === node.tagName);
+        seg = tag + ':nth-of-type(' + (same.indexOf(node) + 1) + ')';
+      }
+      segs.unshift(seg);
+      node = parent;
+    }
+    if (!segs.length) return el.tagName.toLowerCase();
+    for (let i = 0; i < segs.length; i++) {
+      const cand = segs.slice(i).join(' > ');
+      try {
+        if (document.querySelectorAll(cand).length === 1) return cand;
+      } catch (e) { /* continue */ }
+    }
+    return segs.join(' > ');
+  };
   const meta = els.map(el => {
     const tag = el.tagName.toLowerCase();
     const attrs = {};
@@ -87,14 +126,26 @@ COLLECT_JS = r"""() => {
       if (v && String(v).trim()) attrs.value = String(v).slice(0, 80);
     }
     const text = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 120);
-    return { tag, attrs, text };
+    return { tag, attrs, text, loc: buildLoc(el) };
   });
+  // 顶层 iframe: 登录弹窗常以跨域 iframe 嵌 login.* 域(如淘宝首页 mini 登录框嵌
+  // login.taobao.com), 顶层 JS 读不到 iframe 内部内容, 但 src 本身是强信号 ——
+  // 检测器据此识别"页面内嵌登录框"。只上报可见的(隐藏 iframe 如 Cookie 存储/追踪不算)。
+  const _visible = (el) => {
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return r.width > 1 && r.height > 1 && cs.visibility !== 'hidden' && cs.display !== 'none';
+  };
   return {
     els: els,
     meta: meta,
     url: location.href,
     title: document.title,
     text: (document.body ? document.body.innerText : '').replace(/\n{3,}/g, '\n\n').slice(0, 8000),
+    iframes: [...document.querySelectorAll('iframe')].map(f => ({
+      src: f.getAttribute('src') || f.getAttribute('data-src') || f.src || '',
+      visible: _visible(f),
+    })),
   };
 }"""
 
@@ -143,6 +194,8 @@ def render_observation(data, max_elements=200):
 
 
 class Browser:
+    backend = "chrome"
+
     def __init__(self, headless=True, login_state=None):
         self.headless = headless
         self.login_state = login_state  # storage_state 文件路径, 存在则加载, 用于复用登录态

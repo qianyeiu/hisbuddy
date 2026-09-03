@@ -17,7 +17,7 @@ os.environ["NO_PROXY"] = ".huawei.com,.localhost"
 # ==================== 任务配置(调试时直接改这里) ====================
 
 # 任务描述: 自然语言告诉 agent 做什么
-TASK = "打开https://bicloud-beta.huawei.com/ds/portal/#/dataservice/taglist?servicealias=bids，获取第一个接口服务的内容"
+TASK = "在淘宝中找到一款颜值高，购买人数超过1w且电池续航时间超过20小时的降噪耳机，并将它加入购物车"
 
 # 可选: 开始任务前先打开该网址
 START_URL = None  # 例如 "https://example.com"
@@ -35,8 +35,13 @@ MAX_STEPS = 500
 STALL_HINT = 6
 STALL_STOP = 10
 
-# cookie/登录态文件路径(存在则复用, 结束时保存)
+# cookie/登录态文件路径(存在则复用, 结束时保存)。仅 chrome 后端生效(ego 任务空间天然继承登录态)
 LOGIN_STATE = None  # 例如 "session.json"
+
+# 浏览器后端: ego_lite(默认) | chrome。可用环境变量 BROWSER 覆盖。
+BROWSER_BACKEND = os.environ.get("BROWSER", "ego_lite")
+# ego_lite 任务空间名(同名复用已有空间, 继承用户登录态)。可用环境变量 EGO_TASK_SPACE 覆盖。
+EGO_TASK_SPACE = os.environ.get("EGO_TASK_SPACE", "hisbuddy")
 
 # --- 记忆系统(见 Agent.md / memory.py) ---
 # 是否启用记忆: 新请求时 embedding 语义检索注入相关记忆, 任务结束时 LLM 抽取四类记忆写入 milvus-lite
@@ -48,7 +53,7 @@ TOP_K = 5
 # 任务结束后是否用 LLM 抽取记忆(失败不影响任务)
 EXTRACT_MEMORY = True
 # embedding 模型路径(本地 BGE-M3)
-EMBED_MODEL = "./models/BAAI/bge-m3"
+EMBED_MODEL = "BAAI/bge-large-zh-v1.5"
 
 
 def main():
@@ -56,6 +61,7 @@ def main():
 
     from agent import BrowserAgent
     from browser import Browser
+    from ego_browser import EgoBrowser
     from hitl import HumanInTheLoop
     from tools import TOOL_SCHEMAS, ToolRunner
 
@@ -69,7 +75,14 @@ def main():
     model = os.environ.get("LLM_MODEL", "deepseek-chat")
 
     async def _run():
-        browser = Browser(headless=not HEADED, login_state=LOGIN_STATE)
+        if BROWSER_BACKEND == "ego_lite":
+            browser = EgoBrowser(task_space=EGO_TASK_SPACE)
+        elif BROWSER_BACKEND == "chrome":
+            browser = Browser(headless=not HEADED, login_state=LOGIN_STATE)
+        else:
+            raise SystemExit(
+                f"未知 BROWSER={BROWSER_BACKEND!r}(可选: ego_lite / chrome), 请检查 .env 或环境变量"
+            )
         try:
             await browser.start()
             print(f"浏览器已启动: {browser.launched_via}", flush=True)
@@ -94,7 +107,7 @@ def main():
             answer = await agent.run(TASK)
             print("\n===== 最终结果 =====")
             print(answer)
-            if LOGIN_STATE:
+            if LOGIN_STATE and BROWSER_BACKEND == "chrome":
                 await browser.context.storage_state(path=LOGIN_STATE)
                 print(f"登录态已保存: {LOGIN_STATE}")
         finally:
