@@ -53,7 +53,7 @@ TOP_K = 5
 # 任务结束后是否用 LLM 抽取记忆(失败不影响任务)
 EXTRACT_MEMORY = True
 # embedding 模型路径(本地 BGE-M3)
-EMBED_MODEL = "BAAI/bge-large-zh-v1.5"
+EMBED_MODEL = "./models/BAAI/bge-m3"
 
 
 def main():

@@ -29,3 +29,6 @@ __pycache__/
 # 可视化静态资源 & 临时数据
 /lib/
 /tmp/
+
+# codegraph index cache
+.codegraph/
